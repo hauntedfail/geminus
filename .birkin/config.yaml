@@ -82,10 +82,18 @@ verify:
       kind: lint
       timeout_seconds: 120
     - name: go-test
-      cmd: "go test ./..."
+      cmd: "go test ./... -count=1"
       kind: test
       timeout_seconds: 180
-  check_ci_parity: false
+    - name: python-geminish-unittest
+      cmd: "python3 -m unittest discover -s plugin/geminish/tests -v"
+      kind: test
+      timeout_seconds: 120
+    - name: python-plugin-pytest
+      cmd: "GEMINISE_CONFIG=/nonexistent sh -c 'if command -v pytest >/dev/null 2>&1; then pytest -p no:cacheprovider plugin/tests -q; else uv run --with pytest pytest -p no:cacheprovider plugin/tests -q; fi'"
+      kind: test
+      timeout_seconds: 120
+  check_ci_parity: true
 
 invariants:
   forbid_secrets: true
