@@ -48,8 +48,8 @@ On the build computer:
 
 ```sh
 bash scripts/crossbuild.sh
-scp dist/geminus-latest-channel-linux-amd64 btcvps:.local/bin/geminus-latest-channel
-scp deploy/geminus-latest-channel.service btcvps:.config/systemd/user/
+scp dist/geminus-latest-channel-linux-amd64 sibyl:.local/bin/geminus-latest-channel
+scp deploy/geminus-latest-channel.service sibyl:.config/systemd/user/
 ```
 
 On sibyl:
