@@ -42,6 +42,57 @@ MAX_PAGES = 20            # 1,000 mailbox entries per read
 PROMPT_CAP = 100_000      # characters of one message handed to a started turn
 INBOX_CAP = 20_000        # characters of one message shown by geminise_inbox
 _SPLIT_LIMITS = (25_000, 12_000, 8_000, 6_000)  # 6,000 chars is under the byte cap even at 4 bytes each
+SESSION_LOCK_MARKERS = ("SESSION_NOT_OWNED", "MAX_CONCURRENT_SESSIONS")
+SESSION_LOCK_RETRY_DELAYS = (2.0, 4.0, 8.0, 16.0, 30.0)
+_REFUSAL_DIAGNOSTIC_RE = re.compile(
+    r"^\s*(?:error:\s*)?(?:hermes-refusal-reason:\s*|.*?\bhermes-refusal-reason:\s*)?"
+    r"(?:SESSION_NOT_OWNED|MAX_CONCURRENT_SESSIONS)\s*(?:[:(\[-].*)?$",
+    re.IGNORECASE,
+)
+_DELEGATE_LOCK = threading.Lock()
+_DELEGATE_THREADS: dict[threading.Thread, str] = {}
+
+
+def _is_session_lock_error(text: str) -> bool:
+    """Whether ``text`` indicates a transient Hermes session lock refusal."""
+    upper = (text or "").upper()
+    return any(marker in upper for marker in SESSION_LOCK_MARKERS)
+
+
+def _is_refusal_only_stdout(out: str) -> bool:
+    """Whether non-empty stdout consists solely of a Hermes session-lock refusal diagnostic."""
+    lines = [line.strip() for line in (out or "").splitlines() if line.strip()]
+    return bool(lines) and all(_REFUSAL_DIAGNOSTIC_RE.match(line) is not None for line in lines)
+
+
+def active_delegates() -> int:
+    """Return the count of currently alive background delegated-task threads."""
+    with _DELEGATE_LOCK:
+        dead = [t for t in _DELEGATE_THREADS if not t.is_alive()]
+        for t in dead:
+            _DELEGATE_THREADS.pop(t, None)
+        return len(_DELEGATE_THREADS)
+
+
+def active_delegate_ids() -> tuple[str, ...]:
+    """Return message ids for currently alive background delegated-task threads."""
+    with _DELEGATE_LOCK:
+        dead = [t for t in _DELEGATE_THREADS if not t.is_alive()]
+        for t in dead:
+            _DELEGATE_THREADS.pop(t, None)
+        return tuple(_DELEGATE_THREADS.values())
+
+
+def wait_delegates(timeout: float = 30.0) -> None:
+    """Wait for currently running background delegated-task threads."""
+    with _DELEGATE_LOCK:
+        threads = list(_DELEGATE_THREADS)
+    deadline = time.monotonic() + timeout
+    for thread in threads:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        thread.join(remaining)
 
 
 class SendError(ValueError):
@@ -370,10 +421,13 @@ def wake_prompt(cfg: Config, envelope: protocol.Envelope, *, delegated: bool = F
                            text=_capped(envelope.text, PROMPT_CAP, envelope))
 
 
-def _execute_hermes(cfg: Config, wake: Wake) -> tuple[bool, str, str]:
+def _execute_hermes(cfg: Config, wake: Wake, *, run=None, sleep=None,
+                    retry_delays=SESSION_LOCK_RETRY_DELAYS) -> tuple[bool, str, str]:
     """Run one local Hermes turn. Returns (ok, short_detail, output_text)."""
     if not cfg.hermes_bin:
         return False, "hermes executable not found", ""
+    run_fn = subprocess.run if run is None else run
+    sleep_fn = time.sleep if sleep is None else sleep
     if wake.delegated:
         safe_ref = re.sub(r"[^A-Za-z0-9_.-]+", "-", wake.envelope.ref or wake.envelope.id)[:48]
         session_name = f"geminise-delegate-{safe_ref}"
@@ -392,19 +446,35 @@ def _execute_hermes(cfg: Config, wake: Wake) -> tuple[bool, str, str]:
     kwargs: dict = {}
     if sys.platform == "win32":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    try:
-        done = subprocess.run(command, input=wake_prompt(cfg, wake.envelope, delegated=wake.delegated),
-                              text=True, encoding="utf-8", errors="replace", capture_output=True,
-                              timeout=cfg.wake_timeout, env=env, cwd=str(cfg.state_dir), **kwargs)
-    except subprocess.TimeoutExpired:
-        return False, f"turn exceeded {cfg.wake_timeout}s", ""
-    except OSError as exc:
-        return False, f"could not start hermes: {exc.__class__.__name__}", ""
-    out = _clean_hermes_output(done.stdout or "")
-    if done.returncode != 0:
-        err_tail = (done.stderr or done.stdout or "").strip()[-600:]
+    prompt_text = wake_prompt(cfg, wake.envelope, delegated=wake.delegated)
+    delays = tuple(retry_delays)
+    attempt = 0
+    while True:
+        try:
+            done = run_fn(command, input=prompt_text,
+                          text=True, encoding="utf-8", errors="replace", capture_output=True,
+                          timeout=cfg.wake_timeout, env=env, cwd=str(cfg.state_dir), **kwargs)
+        except subprocess.TimeoutExpired:
+            return False, f"turn exceeded {cfg.wake_timeout}s", ""
+        except OSError as exc:
+            return False, f"could not start hermes: {exc.__class__.__name__}", ""
+        out = _clean_hermes_output(done.stdout or "")
+        if done.returncode == 0:
+            return True, "turn completed", out
+        err_text = (done.stderr or "").strip()
+        err_tail = (err_text or (done.stdout or "").strip())[-600:]
+        # Retry transient session-lock refusals only when zero real output was emitted.
+        zero_output = (not out) or (not err_text and _is_refusal_only_stdout(out))
+        if zero_output and _is_session_lock_error(err_tail) and attempt < len(delays):
+            delay = delays[attempt]
+            attempt += 1
+            log.warning(
+                "hermes turn for %s (%s) hit session lock (%s); retrying in %.1fs (%d/%d)",
+                session_name, wake.envelope.id, err_tail[-200:], delay, attempt, len(delays),
+            )
+            sleep_fn(delay)
+            continue
         return False, f"hermes exited {done.returncode}: {err_tail[-300:]}", out or err_tail
-    return True, "turn completed", out
 
 
 def run_turn(cfg: Config, wake: Wake) -> tuple[bool, str]:
@@ -443,24 +513,31 @@ def deliver(cfg: Config, store: Store, wakes: list[Wake], runner=run_turn, *,
         if not store.claim_wake(msg_id):
             continue
         if wake.delegated and mailbox is not None:
-            def _run_delegate(w=wake, mid=msg_id) -> tuple[bool, str]:
+            def _run_delegate(w=wake, mid=msg_id, tracked: bool = background) -> tuple[bool, str]:
                 w_store = Store(cfg.store_path) if background else store
                 w_mailbox = (Mailbox(cfg.base_url, cfg.api_key, cfg.workspace, cfg.session,
                                      timeout=cfg.http_timeout, e2ee_url=cfg.e2ee_url, e2ee_secret=cfg.secret)
                              if background else mailbox)
                 try:
-                    ok, detail = run_delegated_turn(cfg, w_store, w_mailbox, w)
-                except Exception as exc:
-                    ok, detail = False, f"delegate raised {exc.__class__.__name__}"
-                w_store.finish_wake(mid, ok, detail)
-                if not ok:
-                    log.warning("delegate %s failed: %s", mid, detail)
-                else:
-                    log.info("delegate %s from %s completed", mid, w.sender)
-                return ok, detail
+                    try:
+                        ok, detail = run_delegated_turn(cfg, w_store, w_mailbox, w)
+                    except Exception as exc:
+                        ok, detail = False, f"delegate raised {exc.__class__.__name__}"
+                    w_store.finish_wake(mid, ok, detail)
+                    if not ok:
+                        log.warning("delegate %s failed: %s", mid, detail)
+                    else:
+                        log.info("delegate %s from %s completed", mid, w.sender)
+                    return ok, detail
+                finally:
+                    if tracked:
+                        with _DELEGATE_LOCK:
+                            _DELEGATE_THREADS.pop(threading.current_thread(), None)
 
             if background:
                 thread = threading.Thread(target=_run_delegate, name=f"delegate-{wake.envelope.ref}", daemon=True)
+                with _DELEGATE_LOCK:
+                    _DELEGATE_THREADS[thread] = msg_id
                 thread.start()
                 results.append({"id": msg_id, "from": wake.sender, "ok": True, "detail": "delegated worker started"})
                 continue
