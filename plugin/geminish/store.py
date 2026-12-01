@@ -241,12 +241,25 @@ class Store:
                 (msg_id, _now(now) - max_age)).fetchone()
         return row[0] if row else None
 
-    def recover(self, max_age: float, now: float | None = None) -> int:
-        """Release mail whose turn never finished (crash, kill): it waits in the inbox instead."""
+    def recover(self, max_age: float, now: float | None = None, *, active_ids=()) -> int:
+        """Release mail whose turn never finished (crash, kill): it waits in the inbox instead.
+
+        ``active_ids`` names wakes currently owned by live worker threads in this process so
+        long-running or retrying delegates are never abandoned while still executing.
+        """
         cutoff = _now(now) - max_age
+        active = tuple(str(mid) for mid in active_ids if mid)
         with self._tx() as db:
-            db.execute("UPDATE wakes SET status='abandoned', finished_at=? WHERE status='running' AND started_at<?",
-                       (_now(now), cutoff))
+            if active:
+                placeholders = ",".join("?" for _ in active)
+                db.execute(
+                    f"UPDATE wakes SET status='abandoned', finished_at=? "
+                    f"WHERE status='running' AND started_at<? AND msg_id NOT IN ({placeholders})",
+                    (_now(now), cutoff, *active),
+                )
+            else:
+                db.execute("UPDATE wakes SET status='abandoned', finished_at=? WHERE status='running' AND started_at<?",
+                           (_now(now), cutoff))
             cur = db.execute(
                 "UPDATE inbox SET delivered_at=NULL, reason='wake_failed' WHERE delivered_at=? AND at<? AND msg_id "
                 "NOT IN (SELECT msg_id FROM wakes WHERE status='running')", (HELD, cutoff))

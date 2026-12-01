@@ -665,7 +665,7 @@ class TestBridgeResilience(unittest.TestCase):
 
             def _blocking_delegate(*a, **kw):
                 started.set()
-                release.wait(5.0)
+                release.wait()
                 return True, "done"
 
             env = protocol.Envelope(
@@ -684,12 +684,161 @@ class TestBridgeResilience(unittest.TestCase):
                 client.deliver(cfg, store, [wake], mailbox=mb, background=True)  # type: ignore[arg-type]
                 self.assertTrue(started.wait(5.0))
                 self.assertGreaterEqual(client.active_delegates(), 1)
+                self.assertIn(env.id, client.active_delegate_ids())
+                # Active delegate must NOT be abandoned by Store.recover even past wake_timeout.
+                self.assertEqual(store.recover(0.0, now=time.time() + 9999, active_ids=client.active_delegate_ids()), 0)
                 release.set()
                 client.wait_delegates(5.0)
                 self.assertEqual(client.active_delegates(), 0)
             finally:
                 release.set()
+                client.wait_delegates(5.0)
                 client.run_delegated_turn = orig_run_delegated
+
+    def test_non_hermes_harness_does_not_retry_session_lock_and_prose_mention_not_retried(self):
+        secret = hashlib.sha256(b"test-group-secret").digest()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg("mirai", root, secret)
+            cfg.state_dir.mkdir(parents=True)
+            store = Store(cfg.store_path)
+
+            class _FakeApi:
+                def __init__(self):
+                    self.posted: list[dict] = []
+                    self.states: list[dict] = []
+
+                def post(self, sid, peer, content, metadata):
+                    rec = {"id": f"m-{len(self.posted)+1}", "peer_id": peer, "content": content, "metadata": metadata}
+                    self.posted.append(rec)
+                    return rec
+
+                def set_message_metadata(self, sid, mid, metadata):
+                    self.states.append(metadata)
+
+            calls = 0
+            sleeps: list[float] = []
+
+            def _codex_fail(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return bridge.Result(False, "", "SESSION_NOT_OWNED")
+
+            api = _FakeApi()
+            br = bridge.Bridge(
+                cfg, store, api,  # type: ignore[arg-type]
+                find=lambda _b, _c: "/bin/echo",
+                run=_codex_fail,
+                sleep=sleeps.append,
+                session_lock_retry_delays=(1.0, 2.0),
+            )
+            sid = "geminus-mirai-20261201-codex"
+            info = {"persona": "mirai", "human": "h1karu", "harness": "codex", "cwd": str(root)}
+            msg = {"id": "p-codex", "peer_id": "h1karu", "content": "hi", "metadata": {"geminus": {"role": "prompt", "nonce": "n-codex", "state": "queued"}}}
+            br._turn(sid, info, msg, [msg])
+            self.assertEqual(calls, 1)
+            self.assertEqual(sleeps, [])
+
+            # Answer prose mentioning SESSION_NOT_OWNED on stdout (empty stderr) must NOT retry.
+            env = protocol.Envelope(
+                metadata=(
+                    ("id", "msg-prose-1"), ("from", "@chrome"), ("to", "@mirai"), ("kind", "report"),
+                    ("stage", "done"), ("expects_reply", "none"), ("notify", "mention"),
+                    ("status", "open"), ("session", "geminise-main"), ("ref", "ref-prose-1"),
+                ),
+                text="ping",
+            )
+            wake = client.Wake(env, delegated=False)
+
+            class _Done:
+                def __init__(self, returncode: int, stdout: str = "", stderr: str = ""):
+                    self.returncode = returncode
+                    self.stdout = stdout
+                    self.stderr = stderr
+
+            prose_calls = 0
+            prose_sleeps: list[float] = []
+
+            def _prose_run(*a, **kw):
+                nonlocal prose_calls
+                prose_calls += 1
+                return _Done(1, "I recorded the result.\nThe status was SESSION_NOT_OWNED.", "")
+
+            ok, _detail, out = client._execute_hermes(
+                cfg, wake, run=_prose_run, sleep=prose_sleeps.append, retry_delays=(0.5, 1.0),
+            )
+            self.assertFalse(ok)
+            self.assertEqual(prose_calls, 1)
+            self.assertEqual(prose_sleeps, [])
+            self.assertIn("I recorded the result.", out)
+
+    def test_durable_orphan_recovery_on_quiet_session_and_write_failure_retry(self):
+        secret = hashlib.sha256(b"test-group-secret").digest()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg("mirai", root, secret)
+            cfg.state_dir.mkdir(parents=True)
+            store = Store(cfg.store_path)
+            sid = "geminus-mirai-20261201-quiet"
+            store.mark_seen("geminus:n-quiet")
+            store.set_meta(bridge._RUNNING_SESSIONS_META, json.dumps([sid]))
+
+            messages = [
+                {"id": "p-quiet", "peer_id": "h1karu", "content": "q", "metadata": {"geminus": {"role": "prompt", "nonce": "n-quiet", "state": "running"}}},
+            ]
+
+            class _FlakyReconcileApi:
+                def __init__(self):
+                    self.posted: list[dict] = []
+                    self.states: dict[str, dict] = {}
+                    self.fail_state = True
+
+                def pending_sessions(self, _persona):
+                    return []  # Quiet conversation: pending=False
+
+                def set_peer_metadata(self, *a, **kw):
+                    pass
+
+                def messages(self, _sid):
+                    return messages
+
+                def post(self, _sid, peer, content, metadata):
+                    rec = {"id": f"m-{len(self.posted)+1}", "peer_id": peer, "content": content, "metadata": metadata}
+                    self.posted.append(rec)
+                    return rec
+
+                def set_message_metadata(self, _sid, mid, metadata):
+                    if self.fail_state:
+                        raise bridge.MailboxError("Honcho PUT 502")
+                    self.states[mid] = metadata
+
+            api = _FlakyReconcileApi()
+            br = bridge.Bridge(cfg, store, api, find=lambda _b, _c: "", clock=lambda: 1700000200.0)  # type: ignore[arg-type]
+            # First poll: POST succeeds, PUT fails -> durable marker stays scheduled.
+            self.assertEqual(br.poll(), 1)
+            br.wait(5.0)
+            self.assertEqual(len(api.posted), 1)
+            self.assertIsNotNone(store.get_meta(bridge._RUNNING_SESSIONS_META))
+
+            # Second poll: PUT now succeeds; reuses already-posted final output (no duplicate POST) and clears marker.
+            api.fail_state = False
+            self.assertEqual(br.poll(), 1)
+            br.wait(5.0)
+            self.assertEqual(len(api.posted), 1)
+            self.assertEqual(api.states["p-quiet"]["geminus"]["state"], "failed")
+            self.assertIsNone(store.get_meta(bridge._RUNNING_SESSIONS_META))
+
+    def test_restart_failure_handled_without_raising(self):
+        from geminish import cli
+
+        class _Owner:
+            def active_workers(self) -> int:
+                return 0
+
+        def _boom():
+            raise OSError("exec failed")
+
+        self.assertFalse(cli._maybe_restart_after_drain(_Owner(), restart_fn=_boom, active_delegates_fn=lambda: 0))
 
 
 if __name__ == "__main__":

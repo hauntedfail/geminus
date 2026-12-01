@@ -44,8 +44,13 @@ INBOX_CAP = 20_000        # characters of one message shown by geminise_inbox
 _SPLIT_LIMITS = (25_000, 12_000, 8_000, 6_000)  # 6,000 chars is under the byte cap even at 4 bytes each
 SESSION_LOCK_MARKERS = ("SESSION_NOT_OWNED", "MAX_CONCURRENT_SESSIONS")
 SESSION_LOCK_RETRY_DELAYS = (2.0, 4.0, 8.0, 16.0, 30.0)
+_REFUSAL_DIAGNOSTIC_RE = re.compile(
+    r"^\s*(?:error:\s*)?(?:hermes-refusal-reason:\s*|.*?\bhermes-refusal-reason:\s*)?"
+    r"(?:SESSION_NOT_OWNED|MAX_CONCURRENT_SESSIONS)\s*(?:[:(\[-].*)?$",
+    re.IGNORECASE,
+)
 _DELEGATE_LOCK = threading.Lock()
-_DELEGATE_THREADS: set[threading.Thread] = set()
+_DELEGATE_THREADS: dict[threading.Thread, str] = {}
 
 
 def _is_session_lock_error(text: str) -> bool:
@@ -54,13 +59,28 @@ def _is_session_lock_error(text: str) -> bool:
     return any(marker in upper for marker in SESSION_LOCK_MARKERS)
 
 
+def _is_refusal_only_stdout(out: str) -> bool:
+    """Whether non-empty stdout consists solely of a Hermes session-lock refusal diagnostic."""
+    lines = [line.strip() for line in (out or "").splitlines() if line.strip()]
+    return bool(lines) and all(_REFUSAL_DIAGNOSTIC_RE.match(line) is not None for line in lines)
+
+
 def active_delegates() -> int:
     """Return the count of currently alive background delegated-task threads."""
     with _DELEGATE_LOCK:
         dead = [t for t in _DELEGATE_THREADS if not t.is_alive()]
         for t in dead:
-            _DELEGATE_THREADS.discard(t)
+            _DELEGATE_THREADS.pop(t, None)
         return len(_DELEGATE_THREADS)
+
+
+def active_delegate_ids() -> tuple[str, ...]:
+    """Return message ids for currently alive background delegated-task threads."""
+    with _DELEGATE_LOCK:
+        dead = [t for t in _DELEGATE_THREADS if not t.is_alive()]
+        for t in dead:
+            _DELEGATE_THREADS.pop(t, None)
+        return tuple(_DELEGATE_THREADS.values())
 
 
 def wait_delegates(timeout: float = 30.0) -> None:
@@ -444,7 +464,7 @@ def _execute_hermes(cfg: Config, wake: Wake, *, run=None, sleep=None,
         err_text = (done.stderr or "").strip()
         err_tail = (err_text or (done.stdout or "").strip())[-600:]
         # Retry transient session-lock refusals only when zero real output was emitted.
-        zero_output = (not out) or (not err_text and _is_session_lock_error(out) and len(out.splitlines()) <= 3)
+        zero_output = (not out) or (not err_text and _is_refusal_only_stdout(out))
         if zero_output and _is_session_lock_error(err_tail) and attempt < len(delays):
             delay = delays[attempt]
             attempt += 1
@@ -512,12 +532,12 @@ def deliver(cfg: Config, store: Store, wakes: list[Wake], runner=run_turn, *,
                 finally:
                     if tracked:
                         with _DELEGATE_LOCK:
-                            _DELEGATE_THREADS.discard(threading.current_thread())
+                            _DELEGATE_THREADS.pop(threading.current_thread(), None)
 
             if background:
                 thread = threading.Thread(target=_run_delegate, name=f"delegate-{wake.envelope.ref}", daemon=True)
                 with _DELEGATE_LOCK:
-                    _DELEGATE_THREADS.add(thread)
+                    _DELEGATE_THREADS[thread] = msg_id
                 thread.start()
                 results.append({"id": msg_id, "from": wake.sender, "ok": True, "detail": "delegated worker started"})
                 continue

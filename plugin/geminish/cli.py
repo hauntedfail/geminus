@@ -33,6 +33,8 @@ from .store import Store  # noqa: E402
 
 log = logging.getLogger("geminish")
 RING_FLOOR = 1.0  # seconds between two reads caused by rings, however many rings arrive
+OTA_DRAIN_TIMEOUT_SECONDS = 300.0
+OTA_RESTART_RETRY_SECONDS = 30.0
 
 
 def _open():
@@ -115,13 +117,23 @@ def _in_flight_counts(owner, active_delegates_fn=None) -> tuple[int, int]:
     return workers, delegates
 
 
+def _try_restart_poller(restart_fn=None) -> bool:
+    """Invoke ``ota.restart_poller()`` safely; return False on error instead of crashing cmd_poll."""
+    fn = ota.restart_poller if restart_fn is None else restart_fn
+    try:
+        fn()
+        return True
+    except Exception as exc:
+        log.warning("ota: poller restart failed (will retry later): %s", exc)
+        return False
+
+
 def _maybe_restart_after_drain(owner, *, restart_fn=None, active_delegates_fn=None) -> bool:
     """Restart the poller once all in-flight bridge workers and delegated tasks reach zero."""
     workers, delegates = _in_flight_counts(owner, active_delegates_fn=active_delegates_fn)
     if workers == 0 and delegates == 0:
         log.info("ota: all active workers and delegated tasks drained; restarting poller")
-        (ota.restart_poller if restart_fn is None else restart_fn)()
-        return True
+        return _try_restart_poller(restart_fn=restart_fn)
     return False
 
 
@@ -142,19 +154,53 @@ def cmd_poll(args) -> int:
     ota_interval = float(ota_cfg.get("interval_seconds", ota.DEFAULT_INTERVAL_SECONDS))
     next_ota = time.monotonic() + 15.0 if ota_cfg.get("enabled") and not args.once else float("inf")
     pending_restart = False
+    drain_active = False
+    drain_deadline = 0.0
+    next_restart_attempt = 0.0
     failures = 0
     while True:
-        if pending_restart:
-            if _maybe_restart_after_drain(owner):
-                return 0
-            stop.wait(1.0)
-            if stop.is_set():
-                log.info("stopping")
-                return 0
-            continue
+        now_mono = time.monotonic()
+        if drain_active:
+            workers, delegates = _in_flight_counts(owner)
+            if workers == 0 and delegates == 0:
+                if _try_restart_poller():
+                    return 0
+                drain_active = False
+                owner.cancel_drain()
+                next_restart_attempt = time.monotonic() + OTA_RESTART_RETRY_SECONDS
+            elif now_mono >= drain_deadline:
+                log.warning(
+                    "ota: drain timed out after %.0fs with %d worker(s) and %d delegate(s) still active; "
+                    "resuming intake and keeping restart scheduled",
+                    OTA_DRAIN_TIMEOUT_SECONDS, workers, delegates,
+                )
+                drain_active = False
+                owner.cancel_drain()
+                next_restart_attempt = time.monotonic() + OTA_RESTART_RETRY_SECONDS
+            else:
+                stop.wait(1.0)
+                if stop.is_set():
+                    log.info("stopping")
+                    return 0
+                continue
+        elif pending_restart and now_mono >= next_restart_attempt:
+            workers, delegates = _in_flight_counts(owner)
+            if workers == 0 and delegates == 0:
+                if _try_restart_poller():
+                    return 0
+                next_restart_attempt = time.monotonic() + OTA_RESTART_RETRY_SECONDS
+            else:
+                drain_active = True
+                drain_deadline = time.monotonic() + OTA_DRAIN_TIMEOUT_SECONDS
+                owner.begin_drain()
+                log.info(
+                    "ota: retrying bounded drain before restart (%d worker(s), %d delegate(s) active)",
+                    workers, delegates,
+                )
+                continue
         last_read = time.monotonic()
         try:
-            released = store.recover(cfg.wake_timeout)
+            released = store.recover(cfg.wake_timeout, active_ids=client.active_delegate_ids())
             if released:
                 log.warning("%d unfinished wake(s) moved to the inbox", released)
             wakes = client.sync(cfg, store, mailbox)
@@ -177,28 +223,35 @@ def cmd_poll(args) -> int:
             log.exception("poll cycle failed")
         if time.monotonic() >= next_ota:
             next_ota = time.monotonic() + ota_interval
-            try:
-                res = ota.update_geminish(cfg, __version__)
-                if res.get("updated"):
-                    pending_restart = True
-                    workers, delegates = _in_flight_counts(owner)
-                    if workers == 0 and delegates == 0:
-                        ota.restart_poller()
-                        return 0
-                    log.info(
-                        "ota: geminish updated; deferring restart until %d worker(s) and %d delegate(s) drain",
-                        workers, delegates,
-                    )
-                    continue
-            except Exception as exc:
-                log.warning("ota: geminish check failed: %s", exc)
+            if not pending_restart:
+                try:
+                    res = ota.update_geminish(cfg, __version__)
+                    if res.get("updated"):
+                        pending_restart = True
+                        workers, delegates = _in_flight_counts(owner)
+                        if workers == 0 and delegates == 0:
+                            if _try_restart_poller():
+                                return 0
+                            next_restart_attempt = time.monotonic() + OTA_RESTART_RETRY_SECONDS
+                        else:
+                            drain_active = True
+                            drain_deadline = time.monotonic() + OTA_DRAIN_TIMEOUT_SECONDS
+                            owner.begin_drain()
+                            log.info(
+                                "ota: geminish updated; deferring restart until %d worker(s) and %d delegate(s) drain",
+                                workers, delegates,
+                            )
+                            continue
+                except Exception as exc:
+                    log.warning("ota: geminish check failed: %s", exc)
             try:
                 ota.update_geminus_cli(cfg)
             except Exception as exc:
                 log.warning("ota: geminus check failed: %s", exc)
         if args.once:
-            owner.wait(cfg.wake_timeout)
-            client.wait_delegates(cfg.wake_timeout)
+            wait_budget = cfg.wake_timeout + sum(owner._session_lock_retry_delays)
+            owner.wait(wait_budget)
+            client.wait_delegates(wait_budget)
             return 0 if failures == 0 else 1
         # Back off while Honcho is unreachable, up to five minutes; mail waits there meanwhile.
         delay = min(300.0, cfg.poll_seconds * (2 ** min(failures, 5))) if failures else cfg.poll_seconds

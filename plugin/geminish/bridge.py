@@ -53,6 +53,7 @@ MAX_PAGES = 20
 STDERR_TAIL = 600
 SESSION_LOCK_MARKERS = ("SESSION_NOT_OWNED", "MAX_CONCURRENT_SESSIONS")
 SESSION_LOCK_RETRY_DELAYS = (2.0, 4.0, 8.0, 16.0, 30.0)
+_RUNNING_SESSIONS_META = "geminus_running_sessions"
 
 
 def _is_session_lock_error(detail: str) -> bool:
@@ -897,6 +898,7 @@ class Bridge:
         self._session_lock_retry_delays = tuple(session_lock_retry_delays)
         self._workers: dict[str, threading.Thread] = {}
         self._lock = threading.Lock()
+        self._draining = threading.Event()
         self._card_at = 0.0
         self._card_ids: str | None = None
         self._hermes_providers: set[str] = set()
@@ -953,19 +955,62 @@ class Bridge:
         self._card_at, self._card_ids = now, ids
         return True
 
+    # -- durable running-turn tracking & drain control --
+
+    def begin_drain(self) -> None:
+        """Stop admitting new turns in poll() and existing workers so in-flight work can finish."""
+        self._draining.set()
+
+    def cancel_drain(self) -> None:
+        """Resume normal turn admission after a bounded drain timeout or failed restart."""
+        self._draining.clear()
+
+    def _load_running_sessions(self) -> set[str]:
+        if not hasattr(self.store, "get_meta"):
+            return set()
+        raw = self.store.get_meta(_RUNNING_SESSIONS_META)
+        if not raw:
+            return set()
+        try:
+            items = json.loads(raw)
+        except ValueError:
+            return set()
+        return {str(s) for s in items if isinstance(s, str) and s} if isinstance(items, list) else set()
+
+    def _save_running_sessions(self, sids: set[str]) -> None:
+        if not hasattr(self.store, "set_meta"):
+            return
+        self.store.set_meta(_RUNNING_SESSIONS_META, json.dumps(sorted(sids)) if sids else None)
+
+    def _mark_session_running(self, sid: str) -> None:
+        with self._lock:
+            sids = self._load_running_sessions()
+            if sid not in sids:
+                sids.add(sid)
+                self._save_running_sessions(sids)
+
+    def _clear_session_running(self, sid: str) -> None:
+        with self._lock:
+            sids = self._load_running_sessions()
+            if sid in sids:
+                sids.discard(sid)
+                self._save_running_sessions(sids)
+
     # -- finding work --
 
     def poll(self) -> int:
         """Start a worker for every conversation with something to run. Returns how many started."""
-        if not self.enabled:
+        if not self.enabled or self._draining.is_set():
             return 0
         try:
             self.publish_card()
         except MailboxError as exc:
             log.warning("geminus: node card not published: %s", exc)
         started = 0
+        pending_ids: set[str] = set()
         for session in self.api.pending_sessions(self.cfg.me):
             sid = str(session["id"])
+            pending_ids.add(sid)
             with self._lock:
                 worker = self._workers.get(sid)
                 if worker is not None and worker.is_alive():
@@ -974,7 +1019,33 @@ class Bridge:
                 self._workers[sid] = worker
             worker.start()
             started += 1
+        # Also reconcile any conversation that had a running turn before an earlier poller exited,
+        # even if its ``pending`` flag is already False (quiet conversation).
+        with self._lock:
+            orphaned_sids = sorted(self._load_running_sessions() - pending_ids)
+        for sid in orphaned_sids:
+            with self._lock:
+                worker = self._workers.get(sid)
+                if worker is not None and worker.is_alive():
+                    continue
+                worker = threading.Thread(
+                    target=self._reconcile_session, args=(sid,), name=f"geminus-reconcile-{sid}", daemon=True,
+                )
+                self._workers[sid] = worker
+            worker.start()
+            started += 1
         return started
+
+    def _reconcile_session(self, sid: str) -> None:
+        """Reconcile orphaned running prompts on a non-pending conversation without running new prompts."""
+        try:
+            messages = self.api.messages(sid)
+            self._reconcile_orphaned_running(sid, messages)
+            self._clear_session_running(sid)
+        except MailboxError as exc:
+            log.warning("geminus: orphan recovery for %s deferred: %s", sid, exc)
+        except Exception:
+            log.exception("geminus: orphan recovery for %s failed", sid)
 
     def active_workers(self) -> int:
         """Return the count of currently alive per-conversation worker threads."""
@@ -993,7 +1064,7 @@ class Bridge:
     def _serve(self, session: dict) -> None:
         sid = str(session["id"])
         try:
-            while self._serve_once(session):
+            while not self._draining.is_set() and self._serve_once(session):
                 pass
         except MailboxError as exc:
             log.warning("geminus: conversation %s stopped: %s", sid, exc)
@@ -1002,30 +1073,40 @@ class Bridge:
 
     def _serve_once(self, session: dict) -> bool:
         """Clear the pending mark, then run every prompt that is waiting. True means "look again"."""
+        if self._draining.is_set():
+            return False
         sid = str(session["id"])
         raw_meta = session.get("metadata")
         metadata: dict = dict(raw_meta) if isinstance(raw_meta, dict) else {}
         raw_info = metadata.get(KIND)
         info: dict = dict(raw_info) if isinstance(raw_info, dict) else {}
         # Cleared before the read: a prompt written after this is either in the read below or sets
-        # the mark again. If the read itself fails transiently (e.g. Honcho 502), restore pending so
-        # queued prompts are never stranded.
+        # the mark again. If the read or orphan reconciliation fails transiently (e.g. Honcho 502),
+        # restore pending so queued prompts and orphan recovery are never stranded.
         self.api.set_session_metadata(sid, {**metadata, KIND: {**info, "pending": False}})
         try:
             messages = self.api.messages(sid)
+            self._reconcile_orphaned_running(sid, messages)
         except MailboxError:
             try:
                 self.api.set_session_metadata(sid, {**metadata, KIND: {**info, "pending": True}})
             except MailboxError:
                 pass
             raise
-        self._reconcile_orphaned_running(sid, messages)
+        self._clear_session_running(sid)
         ran = False
         for message in messages:
+            if self._draining.is_set():
+                if self._runnable(sid, info, message):
+                    try:
+                        self.api.set_session_metadata(sid, {**metadata, KIND: {**info, "pending": True}})
+                    except MailboxError:
+                        pass
+                return False
             if self._runnable(sid, info, message):
                 self._turn(sid, info, message, messages)
                 ran = True
-        return ran
+        return ran and not self._draining.is_set()
 
     def _reconcile_orphaned_running(self, sid: str, messages: list[dict]) -> int:
         """Close previously-seen prompts left in ``state='running'`` after a prior poller exit.
@@ -1073,9 +1154,9 @@ class Bridge:
             if turn_id in final_outputs:
                 ok_flag, content = final_outputs[turn_id]
                 if ok_flag:
-                    self._state(sid, message, "done")
+                    self._state(sid, message, "done", raise_on_error=True)
                 else:
-                    self._state(sid, message, "failed", (content or "turn failed").strip()[:STDERR_TAIL])
+                    self._state(sid, message, "failed", (content or "turn failed").strip()[:STDERR_TAIL], raise_on_error=True)
                 log.warning(
                     "geminus: reconciled orphaned running prompt %s of %s -> %s (final output present)",
                     turn_id, sid, "done" if ok_flag else "failed",
@@ -1096,7 +1177,7 @@ class Bridge:
                 messages.append(posted)
                 max_seq[turn_id] = next_seq
                 final_outputs[turn_id] = (False, recovery)
-                self._state(sid, message, "failed", "bridge restarted before turn finished")
+                self._state(sid, message, "failed", "bridge restarted before turn finished", raise_on_error=True)
                 log.warning(
                     "geminus: reconciled orphaned running prompt %s of %s -> failed with recovery output",
                     turn_id, sid,
@@ -1161,7 +1242,7 @@ class Bridge:
         supported = "ed25519" if self.human_auth == "ed25519_only" else "ed25519, hmac-sha256"
         return False, f"unsupported signature algorithm {sig_alg!r} (geminish {_bridge_version} supports {supported})"
 
-    def _state(self, sid: str, message: dict, state: str, detail: str = "") -> None:
+    def _state(self, sid: str, message: dict, state: str, detail: str = "", *, raise_on_error: bool = False) -> bool:
         metadata = dict(message.get("metadata") or {})
         meta = dict(metadata.get(KIND) or {})
         meta["state"] = state
@@ -1170,11 +1251,15 @@ class Bridge:
         else:
             meta.pop("detail", None)
         metadata[KIND] = meta
-        message["metadata"] = metadata
         try:
             self.api.set_message_metadata(sid, str(message["id"]), metadata)
+            message["metadata"] = metadata
+            return True
         except MailboxError as exc:
             log.warning("geminus: state %s of prompt %s not recorded: %s", state, message.get("id"), exc)
+            if raise_on_error:
+                raise
+            return False
 
     def _refuse(self, sid: str, message: dict, why: str) -> None:
         log.warning("geminus: prompt %s in %s refused: %s", message.get("id"), sid, why)
@@ -1301,6 +1386,7 @@ class Bridge:
             return
 
         self._state(sid, message, "running")
+        self._mark_session_running(sid)
         if e2ee_url:
             publisher = StreamPublisher(e2ee_url, self.cfg.secret, sid, turn, clock=self._clock)
         log.info("geminus: running prompt %s of %s on %s", turn, sid, harness.id)
@@ -1327,6 +1413,7 @@ class Bridge:
                 res = run(known, text, sink, allow_stream=allow_stream)
                 if (
                     res.ok
+                    or harness.id != "hermes"
                     or seq != 0
                     or buffer
                     or emitted_any
@@ -1371,11 +1458,13 @@ class Bridge:
             for piece in pieces[:-1]:
                 post(piece, final=False)
             post(pieces[-1], final=True)
-            self._state(sid, message, "done")
+            if self._state(sid, message, "done"):
+                self._clear_session_running(sid)
         else:
             for piece in pieces:
                 if piece:
                     post(piece, final=False)
             post(result.detail, final=True, ok=False)
-            self._state(sid, message, "failed", result.detail)
+            if self._state(sid, message, "failed", result.detail):
+                self._clear_session_running(sid)
         log.info("geminus: prompt %s of %s: %s", turn, sid, "done" if result.ok else result.detail)
