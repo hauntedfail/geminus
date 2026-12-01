@@ -107,6 +107,24 @@ def _start_listener(cfg, stop: threading.Event, ring: threading.Event) -> None:
     threading.Thread(target=listener.run, args=(stop,), name="geminish-push", daemon=True).start()
 
 
+def _in_flight_counts(owner, active_delegates_fn=None) -> tuple[int, int]:
+    """Return ``(active_bridge_workers, active_delegated_threads)``."""
+    workers = owner.active_workers() if hasattr(owner, "active_workers") else 0
+    delegates_fn = client.active_delegates if active_delegates_fn is None else active_delegates_fn
+    delegates = delegates_fn()
+    return workers, delegates
+
+
+def _maybe_restart_after_drain(owner, *, restart_fn=None, active_delegates_fn=None) -> bool:
+    """Restart the poller once all in-flight bridge workers and delegated tasks reach zero."""
+    workers, delegates = _in_flight_counts(owner, active_delegates_fn=active_delegates_fn)
+    if workers == 0 and delegates == 0:
+        log.info("ota: all active workers and delegated tasks drained; restarting poller")
+        (ota.restart_poller if restart_fn is None else restart_fn)()
+        return True
+    return False
+
+
 def cmd_poll(args) -> int:
     cfg, store, mailbox = _open()
     _logging(cfg, to_file=not args.once and not args.foreground)
@@ -123,8 +141,17 @@ def cmd_poll(args) -> int:
     ota_cfg = ota.ota_settings(cfg)
     ota_interval = float(ota_cfg.get("interval_seconds", ota.DEFAULT_INTERVAL_SECONDS))
     next_ota = time.monotonic() + 15.0 if ota_cfg.get("enabled") and not args.once else float("inf")
+    pending_restart = False
     failures = 0
     while True:
+        if pending_restart:
+            if _maybe_restart_after_drain(owner):
+                return 0
+            stop.wait(1.0)
+            if stop.is_set():
+                log.info("stopping")
+                return 0
+            continue
         last_read = time.monotonic()
         try:
             released = store.recover(cfg.wake_timeout)
@@ -153,8 +180,16 @@ def cmd_poll(args) -> int:
             try:
                 res = ota.update_geminish(cfg, __version__)
                 if res.get("updated"):
-                    owner.wait(30.0)
-                    ota.restart_poller()
+                    pending_restart = True
+                    workers, delegates = _in_flight_counts(owner)
+                    if workers == 0 and delegates == 0:
+                        ota.restart_poller()
+                        return 0
+                    log.info(
+                        "ota: geminish updated; deferring restart until %d worker(s) and %d delegate(s) drain",
+                        workers, delegates,
+                    )
+                    continue
             except Exception as exc:
                 log.warning("ota: geminish check failed: %s", exc)
             try:
@@ -163,6 +198,7 @@ def cmd_poll(args) -> int:
                 log.warning("ota: geminus check failed: %s", exc)
         if args.once:
             owner.wait(cfg.wake_timeout)
+            client.wait_delegates(cfg.wake_timeout)
             return 0 if failures == 0 else 1
         # Back off while Honcho is unreachable, up to five minutes; mail waits there meanwhile.
         delay = min(300.0, cfg.poll_seconds * (2 ** min(failures, 5))) if failures else cfg.poll_seconds

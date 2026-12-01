@@ -369,6 +369,328 @@ class TestBridgeResilience(unittest.TestCase):
         bridge._kill_tree(_Proc())
         self.assertEqual(killed, [True])
 
+    def test_turn_retries_session_lock_when_zero_output_emitted(self):
+        secret = hashlib.sha256(b"test-group-secret").digest()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg("mirai", root, secret)
+            cfg.state_dir.mkdir(parents=True)
+            store = Store(cfg.store_path)
+
+            class _FakeApi:
+                def __init__(self):
+                    self.posted: list[dict] = []
+                    self.states: list[dict] = []
+
+                def post(self, sid, peer, content, metadata):
+                    rec = {"id": f"m-{len(self.posted)+1}", "peer_id": peer, "content": content, "metadata": metadata}
+                    self.posted.append(rec)
+                    return rec
+
+                def set_message_metadata(self, sid, mid, metadata):
+                    self.states.append(metadata)
+
+            calls = 0
+            sleeps: list[float] = []
+
+            def _flaky_run(harness, binary, sid, known, text, *, cwd, emit, extra_args, timeout, tune):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return bridge.Result(False, "", "Hermes Agent exited with status 1: hermes-refusal-reason: SESSION_NOT_OWNED")
+                if calls == 2:
+                    return bridge.Result(False, "", "Hermes Agent exited with status 1: MAX_CONCURRENT_SESSIONS")
+                emit("recovered ok")
+                return bridge.Result(True, sid)
+
+            api = _FakeApi()
+            br = bridge.Bridge(
+                cfg, store, api,
+                find=lambda _b, _c: "/bin/echo",
+                run=_flaky_run,
+                sleep=sleeps.append,
+                session_lock_retry_delays=(1.0, 2.0, 4.0),
+            )
+            sid = "geminus-mirai-20261201-lock"
+            info = {"persona": "mirai", "human": "h1karu", "harness": "hermes", "cwd": str(root)}
+            msg = {"id": "p-lock", "peer_id": "h1karu", "content": "hi", "metadata": {"geminus": {"role": "prompt", "nonce": "n-lock", "state": "queued"}}}
+            br._turn(sid, info, msg, [msg])
+
+            self.assertEqual(calls, 3)
+            self.assertEqual(sleeps, [1.0, 2.0])
+            self.assertTrue(api.posted[-1]["metadata"]["geminus"]["ok"])
+            self.assertTrue(api.posted[-1]["metadata"]["geminus"]["final"])
+            self.assertEqual(api.posted[-1]["content"], "recovered ok")
+            self.assertEqual(api.states[-1]["geminus"]["state"], "done")
+
+    def test_turn_does_not_retry_session_lock_after_output_emitted(self):
+        secret = hashlib.sha256(b"test-group-secret").digest()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg("mirai", root, secret)
+            cfg.state_dir.mkdir(parents=True)
+            store = Store(cfg.store_path)
+
+            class _FakeApi:
+                def __init__(self):
+                    self.posted: list[dict] = []
+                    self.states: list[dict] = []
+
+                def post(self, sid, peer, content, metadata):
+                    rec = {"id": f"m-{len(self.posted)+1}", "peer_id": peer, "content": content, "metadata": metadata}
+                    self.posted.append(rec)
+                    return rec
+
+                def set_message_metadata(self, sid, mid, metadata):
+                    self.states.append(metadata)
+
+            calls = 0
+            sleeps: list[float] = []
+
+            def _partial_then_fail(harness, binary, sid, known, text, *, cwd, emit, extra_args, timeout, tune):
+                nonlocal calls
+                calls += 1
+                emit("partial output ")
+                return bridge.Result(False, "", "hermes-refusal-reason: SESSION_NOT_OWNED")
+
+            api = _FakeApi()
+            br = bridge.Bridge(
+                cfg, store, api,
+                find=lambda _b, _c: "/bin/echo",
+                run=_partial_then_fail,
+                sleep=sleeps.append,
+                session_lock_retry_delays=(1.0, 2.0),
+            )
+            sid = "geminus-mirai-20261201-partial"
+            info = {"persona": "mirai", "human": "h1karu", "harness": "hermes", "cwd": str(root)}
+            msg = {"id": "p-partial", "peer_id": "h1karu", "content": "hi", "metadata": {"geminus": {"role": "prompt", "nonce": "n-partial", "state": "queued"}}}
+            br._turn(sid, info, msg, [msg])
+
+            self.assertEqual(calls, 1)
+            self.assertEqual(sleeps, [])
+            self.assertFalse(api.posted[-1]["metadata"]["geminus"]["ok"])
+            self.assertEqual(api.states[-1]["geminus"]["state"], "failed")
+
+    def test_reconcile_orphaned_running_closes_seen_prompts_and_preserves_unseen(self):
+        secret = hashlib.sha256(b"test-group-secret").digest()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg("mirai", root, secret)
+            cfg.state_dir.mkdir(parents=True)
+            store = Store(cfg.store_path)
+            store.mark_seen("geminus:n-orphan")
+            store.mark_seen("geminus:n-done")
+            store.mark_seen("geminus:n-failed")
+
+            sid = "geminus-mirai-20261201-orphan"
+            stamp = 1700000100
+            done_text = "already finished"
+            done_out = {
+                "id": "o-done",
+                "peer_id": "mirai",
+                "content": done_text,
+                "metadata": {"geminus": {
+                    "v": 1, "role": "output", "turn": "p-done", "seq": 1, "final": True, "ok": True,
+                    "ts": stamp,
+                    "sig": bridge.sign(secret, done_text, bridge.output_label(sid, "p-done", 1, True, True, ""), stamp),
+                }},
+            }
+            fail_text = "earlier error"
+            fail_out = {
+                "id": "o-failed",
+                "peer_id": "mirai",
+                "content": fail_text,
+                "metadata": {"geminus": {
+                    "v": 1, "role": "output", "turn": "p-failed", "seq": 1, "final": True, "ok": False,
+                    "ts": stamp,
+                    "sig": bridge.sign(secret, fail_text, bridge.output_label(sid, "p-failed", 1, True, False, ""), stamp),
+                }},
+            }
+            messages = [
+                {"id": "p-orphan", "peer_id": "h1karu", "content": "q1", "metadata": {"geminus": {"role": "prompt", "nonce": "n-orphan", "state": "running"}}},
+                {"id": "p-done", "peer_id": "h1karu", "content": "q2", "metadata": {"geminus": {"role": "prompt", "nonce": "n-done", "state": "running"}}},
+                done_out,
+                {"id": "p-failed", "peer_id": "h1karu", "content": "q3", "metadata": {"geminus": {"role": "prompt", "nonce": "n-failed", "state": "running"}}},
+                fail_out,
+                {"id": "p-unseen", "peer_id": "h1karu", "content": "q4", "metadata": {"geminus": {"role": "prompt", "nonce": "n-unseen", "state": "running"}}},
+            ]
+
+            class _FakeApi:
+                def __init__(self):
+                    self.posted: list[dict] = []
+                    self.states: dict[str, dict] = {}
+                    self.session_meta: list[dict] = []
+
+                def set_session_metadata(self, _sid, metadata):
+                    self.session_meta.append(metadata)
+
+                def messages(self, _sid):
+                    return messages
+
+                def post(self, _sid, peer, content, metadata):
+                    rec = {"id": f"m-{len(self.posted)+1}", "peer_id": peer, "content": content, "metadata": metadata}
+                    self.posted.append(rec)
+                    return rec
+
+                def set_message_metadata(self, _sid, mid, metadata):
+                    self.states[mid] = metadata
+
+            api = _FakeApi()
+            br = bridge.Bridge(cfg, store, api, clock=lambda: float(stamp + 10))
+            session = {"id": sid, "metadata": {"kind": "geminus", "geminus": {"persona": "mirai", "pending": True}}}
+            ran = br._serve_once(session)
+            self.assertFalse(ran)
+
+            # Orphan without final output gets signed final=True, ok=False recovery output + failed state.
+            self.assertEqual(len(api.posted), 1)
+            rec = api.posted[0]
+            om = rec["metadata"]["geminus"]
+            self.assertEqual(om["turn"], "p-orphan")
+            self.assertTrue(om["final"])
+            self.assertFalse(om["ok"])
+            self.assertTrue(bridge.verify(
+                secret, rec["content"],
+                bridge.output_label(sid, "p-orphan", om["seq"], True, False, ""),
+                om["ts"], om["sig"],
+            ))
+            self.assertEqual(api.states["p-orphan"]["geminus"]["state"], "failed")
+            # Existing final outputs only update prompt state without posting duplicates.
+            self.assertEqual(api.states["p-done"]["geminus"]["state"], "done")
+            self.assertEqual(api.states["p-failed"]["geminus"]["state"], "failed")
+            # Unseen prompt is left untouched.
+            self.assertNotIn("p-unseen", api.states)
+
+    def test_client_execute_hermes_retries_session_lock_only_when_zero_output(self):
+        secret = hashlib.sha256(b"test-group-secret").digest()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg("mirai", root, secret)
+            cfg.state_dir.mkdir(parents=True)
+            env = protocol.Envelope(
+                metadata=(
+                    ("id", "msg-lock-1"), ("from", "@chrome"), ("to", "@mirai"), ("kind", "report"),
+                    ("stage", "done"), ("expects_reply", "none"), ("notify", "mention"),
+                    ("status", "open"), ("session", "geminise-main"), ("ref", "ref-lock-1"),
+                ),
+                text="ping",
+            )
+            wake = client.Wake(env, delegated=False)
+
+            class _Done:
+                def __init__(self, returncode: int, stdout: str = "", stderr: str = ""):
+                    self.returncode = returncode
+                    self.stdout = stdout
+                    self.stderr = stderr
+
+            # Retries on SESSION_NOT_OWNED with empty stdout and succeeds on attempt 2.
+            sleeps: list[float] = []
+            seq = [
+                _Done(1, "", "hermes-refusal-reason: SESSION_NOT_OWNED"),
+                _Done(0, "all good\nsession_id: abc\n", ""),
+            ]
+            ok, detail, out = client._execute_hermes(
+                cfg, wake,
+                run=lambda *a, **kw: seq.pop(0),
+                sleep=sleeps.append,
+                retry_delays=(0.5, 1.0),
+            )
+            self.assertTrue(ok, detail)
+            self.assertEqual(out, "all good")
+            self.assertEqual(sleeps, [0.5])
+
+            # Does NOT retry when real output was already emitted on stdout.
+            sleeps2: list[float] = []
+            calls2 = 0
+
+            def _run_with_stdout(*a, **kw):
+                nonlocal calls2
+                calls2 += 1
+                return _Done(1, "already produced answer", "hermes-refusal-reason: SESSION_NOT_OWNED")
+
+            ok2, detail2, out2 = client._execute_hermes(
+                cfg, wake,
+                run=_run_with_stdout,
+                sleep=sleeps2.append,
+                retry_delays=(0.5, 1.0),
+            )
+            self.assertFalse(ok2)
+            self.assertIn("SESSION_NOT_OWNED", detail2)
+            self.assertEqual(out2, "already produced answer")
+            self.assertEqual(calls2, 1)
+            self.assertEqual(sleeps2, [])
+
+    def test_ota_pending_restart_drains_workers_and_delegates(self):
+        from geminish import cli
+        import threading
+
+        restarts: list[bool] = []
+        state = {"workers": 1, "delegates": 1}
+
+        class _Owner:
+            def active_workers(self) -> int:
+                return state["workers"]
+
+        owner = _Owner()
+        # Both active -> do not restart.
+        self.assertFalse(cli._maybe_restart_after_drain(
+            owner, restart_fn=lambda: restarts.append(True), active_delegates_fn=lambda: state["delegates"],
+        ))
+        self.assertEqual(restarts, [])
+
+        # Worker finished, delegate still active -> do not restart.
+        state["workers"] = 0
+        self.assertFalse(cli._maybe_restart_after_drain(
+            owner, restart_fn=lambda: restarts.append(True), active_delegates_fn=lambda: state["delegates"],
+        ))
+        self.assertEqual(restarts, [])
+
+        # Both drained to zero -> restart triggers.
+        state["delegates"] = 0
+        self.assertTrue(cli._maybe_restart_after_drain(
+            owner, restart_fn=lambda: restarts.append(True), active_delegates_fn=lambda: state["delegates"],
+        ))
+        self.assertEqual(restarts, [True])
+
+        # Verify client.deliver tracks background delegate threads in active_delegates().
+        secret = hashlib.sha256(b"test-group-secret").digest()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg("mirai", root, secret)
+            cfg.state_dir.mkdir(parents=True)
+            store = Store(cfg.store_path)
+            mb = _FakeMailbox()
+            started = threading.Event()
+            release = threading.Event()
+            orig_run_delegated = client.run_delegated_turn
+
+            def _blocking_delegate(*a, **kw):
+                started.set()
+                release.wait(5.0)
+                return True, "done"
+
+            env = protocol.Envelope(
+                metadata=(
+                    ("id", "msg-del-track"), ("from", "@chrome"), ("to", "@mirai"), ("kind", client.DELEGATE_KIND),
+                    ("stage", "decided"), ("expects_reply", "requested"), ("notify", "mention"),
+                    ("status", "open"), ("session", "geminise-main"), ("ref", "ref-del-track"),
+                ),
+                text="wait task",
+            )
+            store.settle(env.id, "chrome", "wake", "delegated", ref=env.ref, kind=client.DELEGATE_KIND,
+                         wire=protocol.serialize(env))
+            wake = client.Wake(env, delegated=True)
+            client.run_delegated_turn = _blocking_delegate
+            try:
+                client.deliver(cfg, store, [wake], mailbox=mb, background=True)  # type: ignore[arg-type]
+                self.assertTrue(started.wait(5.0))
+                self.assertGreaterEqual(client.active_delegates(), 1)
+                release.set()
+                client.wait_delegates(5.0)
+                self.assertEqual(client.active_delegates(), 0)
+            finally:
+                release.set()
+                client.run_delegated_turn = orig_run_delegated
+
 
 if __name__ == "__main__":
     unittest.main()

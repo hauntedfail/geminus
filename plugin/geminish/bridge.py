@@ -51,6 +51,14 @@ DEFAULT_TIMEOUT = 3600
 PAGE = 50
 MAX_PAGES = 20
 STDERR_TAIL = 600
+SESSION_LOCK_MARKERS = ("SESSION_NOT_OWNED", "MAX_CONCURRENT_SESSIONS")
+SESSION_LOCK_RETRY_DELAYS = (2.0, 4.0, 8.0, 16.0, 30.0)
+
+
+def _is_session_lock_error(detail: str) -> bool:
+    """Whether ``detail`` indicates a transient Hermes session lock refusal."""
+    upper = (detail or "").upper()
+    return any(marker in upper for marker in SESSION_LOCK_MARKERS)
 
 
 # ----- signatures ------------------------------------------------------------------
@@ -880,10 +888,13 @@ class Bridge:
     long turn in one does not hold back another, or the mail poller."""
 
     def __init__(self, cfg, store, api: Api, *, harnesses=HARNESSES, find=find_binary, run=run_prompt,
-                 clock=time.time, discover_models=discover_hermes_models):
+                 clock=time.time, discover_models=discover_hermes_models,
+                 sleep=time.sleep, session_lock_retry_delays=SESSION_LOCK_RETRY_DELAYS):
         self.cfg, self.store, self.api = cfg, store, api
         self._harnesses, self._find, self._run, self._clock = harnesses, find, run, clock
         self._discover_models = discover_models
+        self._sleep = sleep
+        self._session_lock_retry_delays = tuple(session_lock_retry_delays)
         self._workers: dict[str, threading.Thread] = {}
         self._lock = threading.Lock()
         self._card_at = 0.0
@@ -965,6 +976,13 @@ class Bridge:
             started += 1
         return started
 
+    def active_workers(self) -> int:
+        """Return the count of currently alive per-conversation worker threads."""
+        with self._lock:
+            alive = {sid: worker for sid, worker in self._workers.items() if worker.is_alive()}
+            self._workers = alive
+            return len(alive)
+
     def wait(self, timeout: float = 30.0) -> None:
         """Wait for the running workers; for tests and for a one-shot poll."""
         with self._lock:
@@ -1001,12 +1019,90 @@ class Bridge:
             except MailboxError:
                 pass
             raise
+        self._reconcile_orphaned_running(sid, messages)
         ran = False
         for message in messages:
             if self._runnable(sid, info, message):
                 self._turn(sid, info, message, messages)
                 ran = True
         return ran
+
+    def _reconcile_orphaned_running(self, sid: str, messages: list[dict]) -> int:
+        """Close previously-seen prompts left in ``state='running'`` after a prior poller exit.
+
+        Since ``_serve`` runs one worker per conversation, no turn for ``sid`` is active when
+        ``_serve_once`` begins. Any seen prompt still marked ``running`` without a final output
+        would otherwise leave geminus clients stuck waiting indefinitely on reopen.
+        """
+        final_outputs: dict[str, tuple[bool, str]] = {}
+        max_seq: dict[str, int] = {}
+        last_native: dict[str, str] = {}
+        for item in messages:
+            ometa = (item.get("metadata") or {}).get(KIND)
+            if not isinstance(ometa, dict) or ometa.get("role") != "output" or item.get("peer_id") != self.cfg.me:
+                continue
+            turn_id = str(ometa.get("turn") or "")
+            seq_val = ometa.get("seq")
+            stamp = ometa.get("ts")
+            content = item.get("content")
+            native = ometa.get("native") or ""
+            final_flag = ometa.get("final") is True
+            ok_flag = ometa.get("ok") is True
+            if (not turn_id or type(seq_val) is not int or type(stamp) is not int
+                    or not isinstance(content, str) or not isinstance(native, str)):
+                continue
+            label = output_label(sid, turn_id, seq_val, final_flag, ok_flag, native)
+            if not verify(self.cfg.secret, content, label, stamp, ometa.get("sig")):
+                continue
+            if seq_val > max_seq.get(turn_id, 0):
+                max_seq[turn_id] = seq_val
+            if native:
+                last_native[turn_id] = native
+            if final_flag:
+                final_outputs[turn_id] = (ok_flag, content)
+
+        reconciled = 0
+        for message in list(messages):
+            meta = (message.get("metadata") or {}).get(KIND)
+            if not isinstance(meta, dict) or meta.get("role") != "prompt" or meta.get("state") != "running":
+                continue
+            turn_id = str(message.get("id") or "")
+            nonce = meta.get("nonce")
+            if not turn_id or not isinstance(nonce, str) or not self.store.is_seen("geminus:" + nonce):
+                continue
+            if turn_id in final_outputs:
+                ok_flag, content = final_outputs[turn_id]
+                if ok_flag:
+                    self._state(sid, message, "done")
+                else:
+                    self._state(sid, message, "failed", (content or "turn failed").strip()[:STDERR_TAIL])
+                log.warning(
+                    "geminus: reconciled orphaned running prompt %s of %s -> %s (final output present)",
+                    turn_id, sid, "done" if ok_flag else "failed",
+                )
+            else:
+                next_seq = max_seq.get(turn_id, 0) + 1
+                native = last_native.get(turn_id, "")
+                stamp = int(self._clock())
+                recovery = f"The bridge on {self.cfg.me} restarted before this turn finished; send the prompt again to retry."
+                out_meta: dict = {
+                    "v": 1, "role": "output", "turn": turn_id, "seq": next_seq,
+                    "final": True, "ok": False, "ts": stamp,
+                    "sig": sign(self.cfg.secret, recovery, output_label(sid, turn_id, next_seq, True, False, native), stamp),
+                }
+                if native:
+                    out_meta["native"] = native
+                posted = self.api.post(sid, self.cfg.me, recovery, {KIND: out_meta})
+                messages.append(posted)
+                max_seq[turn_id] = next_seq
+                final_outputs[turn_id] = (False, recovery)
+                self._state(sid, message, "failed", "bridge restarted before turn finished")
+                log.warning(
+                    "geminus: reconciled orphaned running prompt %s of %s -> failed with recovery output",
+                    turn_id, sid,
+                )
+            reconciled += 1
+        return reconciled
 
     def _runnable(self, sid: str, info: dict, message: dict) -> bool:
         meta = (message.get("metadata") or {}).get(KIND)
@@ -1137,8 +1233,12 @@ class Bridge:
 
         e2ee_url = str(getattr(getattr(self.api, "_mailbox", None), "_e2ee_url", "") or "").strip()
         publisher: StreamPublisher | None = None
+        emitted_any = False
 
         def emit(text: str) -> None:
+            nonlocal emitted_any
+            if text:
+                emitted_any = True
             buffer.append(text)
             if publisher is not None and not publisher.disabled:
                 publisher.emit_delta(text)
@@ -1146,8 +1246,10 @@ class Bridge:
             flush()
 
         def on_event(piece: StreamPiece) -> None:
+            nonlocal emitted_any
             if publisher is None or publisher.disabled:
                 return
+            emitted_any = True
             if piece.kind == "tool_use":
                 publisher.emit_tool_use(piece.tool, piece.detail)
             elif piece.kind == "tool_result":
@@ -1219,21 +1321,42 @@ class Bridge:
             return self._run(harness, binary, sid, known, text, cwd=cwd, emit=sink, extra_args=extra,
                              timeout=self.timeout, tune=tune)
 
+        def run_with_lock_retry(known, text=message["content"], sink=emit, *, allow_stream: bool = True):
+            attempt = 0
+            while True:
+                res = run(known, text, sink, allow_stream=allow_stream)
+                if (
+                    res.ok
+                    or seq != 0
+                    or buffer
+                    or emitted_any
+                    or not _is_session_lock_error(res.detail)
+                    or attempt >= len(self._session_lock_retry_delays)
+                ):
+                    return res
+                delay = self._session_lock_retry_delays[attempt]
+                attempt += 1
+                log.warning(
+                    "geminus: prompt %s of %s hit session lock (%s); retrying in %.1fs (%d/%d)",
+                    turn, sid, res.detail, delay, attempt, len(self._session_lock_retry_delays),
+                )
+                self._sleep(delay)
+
         result = None
         try:
             for name, line in preludes:
                 # What the program says to a setting is shown when the owner has just changed it.
                 changed = asked[name] != (last.get(name) or "")
-                took = run(native, line, emit if changed else (lambda _text: None), allow_stream=False)
+                took = run_with_lock_retry(native, line, emit if changed else (lambda _text: None), allow_stream=False)
                 if not took.ok:
                     result = Result(False, took.native, f"{harness.name} did not take the {name} setting: {took.detail}")
                     break
                 native = took.native or native
             if result is None:
-                result = run(native)
+                result = run_with_lock_retry(native)
                 if not result.ok and native is None and seq == 0 and not buffer and "already in use" in result.detail:
                     # An earlier turn created the program's session but its output never reached Honcho.
-                    result = run(harness.native_id(sid, None))
+                    result = run_with_lock_retry(harness.native_id(sid, None))
         except Exception as exc:
             log.exception("geminus: unexpected error running prompt %s of %s", turn, sid)
             result = Result(False, native or "", f"{harness.name} runner failed: {exc.__class__.__name__}: {exc}")
