@@ -260,6 +260,7 @@ func TestBTPRotatingDemuxTagsAndSilentDrop(t *testing.T) {
 	_, _, _, _, keysI, _ := mustPairSession(t)
 	now := time.Unix(1796200000, 0)
 	tbl := NewTagTable()
+	tbl.nowFn = func() time.Time { return now }
 	if err := tbl.RegisterSession("peer-a", keysI.DemuxRoot, 1, now); err != nil {
 		t.Fatal(err)
 	}
@@ -284,6 +285,17 @@ func TestBTPRotatingDemuxTagsAndSilentDrop(t *testing.T) {
 	// Consumed one-time tag must be rejected on replay (Silent Drop).
 	if _, err := tbl.Lookup(tag0[:]); err != ErrUnknownDemuxTag {
 		t.Fatalf("replayed BTP tag must fail with ErrUnknownDemuxTag, got %v", err)
+	}
+	// F6.2: Crossing a 5-minute epoch boundary automatically refreshes session tags.
+	futureTime := now.Add(3 * DemuxEpochDuration)
+	tbl.nowFn = func() time.Time { return futureTime }
+	futureEp := CurrentDemuxEpoch(futureTime)
+	tagFuture, err := DeriveDemuxTag(keysI.DemuxRoot, 1, futureEp, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if peer, err := tbl.Lookup(tagFuture[:]); err != nil || peer != "peer-a" {
+		t.Fatalf("F6.2 epoch refresh failed: peer=%q err=%v", peer, err)
 	}
 	// Random probe tag must fail in O(1) with ErrUnknownDemuxTag.
 	var probe [DemuxTagSize]byte

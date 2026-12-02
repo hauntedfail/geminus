@@ -123,6 +123,7 @@ type StreamCoalescer struct {
 	window  time.Duration
 	cover   bool
 	emitFn  func(CoalescedBatch) error
+	firstErr error
 	stopCh  chan struct{}
 	doneCh  chan struct{}
 	started bool
@@ -174,7 +175,13 @@ func (c *StreamCoalescer) Start() {
 			case <-c.stopCh:
 				return
 			case <-tk.C:
-				_ = c.flushTick()
+				if err := c.flushTick(); err != nil {
+					c.mu.Lock()
+					if c.firstErr == nil {
+						c.firstErr = err
+					}
+					c.mu.Unlock()
+				}
 			}
 		}
 	}()
@@ -238,5 +245,10 @@ func (c *StreamCoalescer) Close() error {
 	if started {
 		<-c.doneCh
 	}
-	return c.Flush()
+	if err := c.Flush(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.firstErr
 }

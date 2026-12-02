@@ -149,7 +149,7 @@ func TestCompiledGeminisedDirectUDPAndTwoHopRelay(t *testing.T) {
 	}
 	hop2Addr := strings.Fields(hop2Ready)[1]
 
-	hop1Cmd := exec.Command(bin, "relay", "--listen", "127.0.0.1:0", "--path", "/v1/events", "--allow-hop-forward")
+	hop1Cmd := exec.Command(bin, "relay", "--listen", "127.0.0.1:0", "--path", "/v1/events", "--allow-hop-forward", "--allow-loopback-hop")
 	hop1Stdout, _ := hop1Cmd.StdoutPipe()
 	if err := hop1Cmd.Start(); err != nil {
 		t.Fatal(err)

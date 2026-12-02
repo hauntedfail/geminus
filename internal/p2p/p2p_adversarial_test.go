@@ -204,6 +204,7 @@ func TestTwoHopBlindRelayA3InspectionAndUnlinkability(t *testing.T) {
 
 	hop1Srv := NewBlindRelayServer("/v1/events")
 	hop1Srv.AllowHopForward = true
+	hop1Srv.AllowLoopbackHop = true
 	hop1Srv.HopTLSConfig = tlsCfg2
 	hop1Srv.Observer = func(remoteAddr string, op byte, slot [RelaySlotSize]byte, payload []byte) {
 		mu.Lock()
@@ -443,5 +444,41 @@ func TestTier2SOCKS5RemoteDNSOnlyAndEndToEnd(t *testing.T) {
 	}
 	if sawATYP != socks5AtypDomain || !strings.HasSuffix(sawOnionDomain, ".onion") {
 		t.Fatalf("SOCKS5 did not use remote ATYP=0x03 .onion resolution: atyp=%x dom=%q", sawATYP, sawOnionDomain)
+	}
+}
+
+func TestRelayHopForwardSSRFBlockedByDefault(t *testing.T) {
+	srv := NewBlindRelayServer("/v1/events")
+	srv.AllowHopForward = true
+	// Default: AllowLoopbackHop == false, AllowedHopHosts empty.
+	blocked := []string{
+		"ws://127.0.0.1:8080/v1/events",
+		"wss://127.0.0.1:8443/v1/events",
+		"wss://localhost:8443/v1/events",
+		"wss://[::1]:8443/v1/events",
+		"wss://10.0.0.5:8443/v1/events",
+		"wss://172.16.0.10:8443/v1/events",
+		"wss://192.168.1.1:8443/v1/events",
+		"wss://169.254.169.254/latest/meta-data",
+		"wss://100.64.0.1:8443/v1/events",
+		"wss://[fc00::1]:8443/v1/events",
+		"http://1.1.1.1/v1/events",
+	}
+	for _, u := range blocked {
+		if err := srv.ValidateHopTarget(u); err == nil {
+			t.Fatalf("F3 SSRF violation: ValidateHopTarget(%q) unexpectedly allowed", u)
+		}
+	}
+	// Public wss:// IP allowed when no allowlist restricts it.
+	if err := srv.ValidateHopTarget("wss://1.1.1.1:443/v1/events"); err != nil {
+		t.Fatalf("valid public wss:// target unexpectedly rejected: %v", err)
+	}
+	// Explicit allowlist rejects unlisted public host.
+	srv.AllowedHopHosts = []string{"9.9.9.9:443"}
+	if err := srv.ValidateHopTarget("wss://1.1.1.1:443/v1/events"); err == nil {
+		t.Fatalf("unlisted public host unexpectedly passed AllowedHopHosts")
+	}
+	if err := srv.ValidateHopTarget("wss://9.9.9.9:443/v1/events"); err != nil {
+		t.Fatalf("allowlisted public host unexpectedly rejected: %v", err)
 	}
 }

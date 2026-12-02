@@ -2,14 +2,16 @@
 """Deterministic Stage 4 Live PCAP & Empirical Privacy Lab (I-SPEC v1).
 
 Compiles the real `geminised` binary with CGO_ENABLED=0, captures live loopback
-traffic via `tcpdump -i lo0`, runs:
+traffic via `tcpdump --immediate-mode -B 8192 -i lo0`, runs:
   1. Direct UDP P2P session + 1,000 unauthenticated random UDP probes (Silent Drop IF-4)
+     + F2 check asserting zero 16-byte BTP tag reuse across all UDP datagrams
   2. 2-Hop Stateless Blind Relay session + 100 unauthenticated HTTP probes (IF-3)
-  3. Raw pcap scanning via tshark + binary search for forbidden wire strings (IF-3),
-     UDP bucket length alignment (IF-6), and zero DNS / non-loopback egress (IF-9).
-
-Exits 0 iff every empirical Stage 4 check passes; writes raw pcap + JSON report
-to `--out-dir` for independent Certifier evidence bundling.
+     + explicit tshark audit asserting TCP/HTTP/WS frames were captured and
+       100% of WebSocket-carried Layer 2 frames align to declared size buckets (IF-6)
+  3. Tier 2 High-Anonymity SOCKS5 (.onion ATYP=0x03) session against compiled
+     `geminised node --tcp-listen --tier 2` (F5)
+  4. Raw pcap scanning via tshark + binary search for forbidden wire strings (IF-3),
+     0 DNS queries / 0 non-loopback packets (IF-9), and 0600 encrypted LocalStore (IF-8).
 """
 from __future__ import annotations
 
@@ -19,10 +21,12 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -37,8 +41,13 @@ FORBIDDEN_WIRE_TOKENS = [
     b"updates.push.services.mozilla.com",
     b"PCERT_LAB_SECRET_UDP_PROMPT_42",
     b"PCERT_LAB_SECRET_2HOP_PROMPT_99",
+    b"PCERT_LAB_SECRET_TIER2_ONION_77",
 ]
 VALID_UDP_WIRE_SIZES = {280, 1048}  # 24B BTP outer header + {256, 1024}B bucket chunk
+
+
+def is_valid_l2_bucket(n: int) -> bool:
+    return n in (256, 1024, 4096) or (n > 4096 and n % 4096 == 0)
 
 
 def sha256_file(path: Path) -> str:
@@ -70,6 +79,80 @@ def wait_ready(proc: subprocess.Popen[str], timeout_s: float = 5.0) -> str:
     raise TimeoutError("timed out waiting for READY line")
 
 
+def start_local_socks5(target_host: str, target_port: int) -> tuple[socket.socket, int, dict[str, object]]:
+    """Minimal RFC 1928 SOCKS5 proxy verifying ATYP=0x03 (.onion) remote resolution."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    state: dict[str, object] = {"atyp": None, "domain": None}
+
+    def recv_exact(sock: socket.socket, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise EOFError("short read")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def pipe(src: socket.socket, dst: socket.socket) -> None:
+        try:
+            while True:
+                data = src.recv(8192)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def serve() -> None:
+        try:
+            cli, _ = srv.accept()
+        except OSError:
+            return
+        try:
+            hdr = recv_exact(cli, 2)
+            nmethods = hdr[1]
+            recv_exact(cli, nmethods)
+            cli.sendall(b"\x05\x00")
+            req = recv_exact(cli, 4)
+            atyp = req[3]
+            state["atyp"] = atyp
+            if atyp == 0x03:
+                dlen = recv_exact(cli, 1)[0]
+                dom = recv_exact(cli, dlen).decode("utf-8", "replace")
+                state["domain"] = dom
+            elif atyp == 0x01:
+                recv_exact(cli, 4)
+            elif atyp == 0x04:
+                recv_exact(cli, 16)
+            recv_exact(cli, 2)
+            up = socket.create_connection((target_host, target_port), timeout=5)
+            cli.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+            t1 = threading.Thread(target=pipe, args=(cli, up), daemon=True)
+            t2 = threading.Thread(target=pipe, args=(up, cli), daemon=True)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+            up.close()
+        except Exception:
+            pass
+        finally:
+            cli.close()
+            srv.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return srv, port, state
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="I-SPEC v1 Stage 4 Live PCAP Privacy Lab")
     ap.add_argument("--repo", default=".", help="path to geminus repo root")
@@ -85,12 +168,10 @@ def main() -> int:
     tcpdump_proc: subprocess.Popen[bytes] | None = None
 
     try:
-        # Build real geminised binary (CGO_ENABLED=0).
         bin_path = work / "geminised"
         env = dict(os.environ, CGO_ENABLED="0")
         run_cmd(["go", "build", "-o", str(bin_path), "./cmd/geminised"], cwd=repo, env=env)
 
-        # Generate 0600 keys.
         owner_key = work / "owner.key"
         client_key = work / "client.key"
         client_pub = work / "client.pub.json"
@@ -101,7 +182,6 @@ def main() -> int:
         run_cmd([str(bin_path), "keygen", "--out", str(client_key), "--pub", str(client_pub)], cwd=repo)
         run_cmd([str(bin_path), "keygen", "--out", str(peer_key), "--pub", str(peer_pub)], cwd=repo)
 
-        # Start 2-hop blind relays + UDP node before starting port-filtered tcpdump.
         hop2 = subprocess.Popen(
             [str(bin_path), "relay", "--listen", "127.0.0.1:0", "--path", "/v1/events"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(repo),
@@ -111,7 +191,14 @@ def main() -> int:
         hop2_port = int(hop2_addr.rsplit(":", 1)[1])
 
         hop1 = subprocess.Popen(
-            [str(bin_path), "relay", "--listen", "127.0.0.1:0", "--path", "/v1/events", "--allow-hop-forward"],
+            [
+                str(bin_path), "relay",
+                "--listen", "127.0.0.1:0",
+                "--path", "/v1/events",
+                "--allow-hop-forward",
+                "--allow-loopback-hop",
+                "--hop-allowlist", hop2_addr,
+            ],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(repo),
         )
         procs.append(hop1)
@@ -135,14 +222,33 @@ def main() -> int:
         udp_addr = wait_ready(udp_node).split()[2]
         udp_port = int(udp_addr.rsplit(":", 1)[1])
 
-        # Start live tcpdump on lo0 filtered strictly to our lab ports + port 53 (to detect any DNS leak).
+        tier2_node = subprocess.Popen(
+            [
+                str(bin_path), "node",
+                "--identity", str(peer_key),
+                "--peer-pub", str(client_pub),
+                "--owner-pub", owner_pub,
+                "--tcp-listen", "127.0.0.1:0",
+                "--tier", "2",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(repo),
+        )
+        procs.append(tier2_node)
+        tier2_addr = wait_ready(tier2_node).split()[2]
+        tier2_host, tier2_port_str = tier2_addr.rsplit(":", 1)
+        tier2_port = int(tier2_port_str)
+        _, socks_port, socks_state = start_local_socks5(tier2_host, tier2_port)
+
         pcap_path = out_dir / "stage4_live.pcap"
-        bpf = f"(udp port {udp_port}) or (tcp port {hop1_port}) or (tcp port {hop2_port}) or (port 53)"
+        bpf = (
+            f"(udp port {udp_port}) or (tcp port {hop1_port}) or (tcp port {hop2_port}) "
+            f"or (tcp port {tier2_port}) or (tcp port {socks_port}) or (port 53)"
+        )
         tcpdump_proc = subprocess.Popen(
-            ["tcpdump", "-i", "lo0", "-U", "-s", "0", "-w", str(pcap_path), bpf],
+            ["tcpdump", "--immediate-mode", "-B", "8192", "-i", "lo0", "-U", "-s", "0", "-w", str(pcap_path), bpf],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        time.sleep(0.6)
+        time.sleep(0.8)
 
         # 1. Active Probing / Silent Drop: 1,000 random UDP probes -> MUST get 0 bytes back.
         probe_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -227,8 +333,25 @@ def main() -> int:
         )
         relay_node.wait(timeout=5)
 
-        time.sleep(0.5)
-        tcpdump_proc.terminate()
+        # 5. Tier 2 Live SOCKS5 (.onion ATYP=0x03) Session against compiled `geminised node --tcp-listen --tier 2`.
+        fake_onion = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.onion:443"
+        tier2_reply = run_cmd(
+            [
+                str(bin_path), "dial",
+                "--identity", str(client_key),
+                "--peer-pub", str(peer_pub),
+                "--owner-key", str(owner_key),
+                "--tor-socks5", f"127.0.0.1:{socks_port}",
+                "--onion", fake_onion,
+                "--session", "lab-tier2-1",
+                "--prompt", "PCERT_LAB_SECRET_TIER2_ONION_77",
+            ],
+            cwd=repo,
+        )
+        tier2_node.wait(timeout=5)
+
+        time.sleep(1.0)
+        tcpdump_proc.send_signal(signal.SIGINT)
         tcpdump_proc.wait(timeout=5)
         tcpdump_proc = None
 
@@ -241,38 +364,84 @@ def main() -> int:
             if cnt > 0:
                 forbidden_hits[tok.decode("utf-8", "replace")] = cnt
 
-        # Inspect UDP packets with tshark.
         tshark_udp = run_cmd(
             [
                 "tshark", "-r", str(pcap_path),
                 "-Y", f"udp.port == {udp_port}",
-                "-T", "fields", "-e", "udp.srcport", "-e", "udp.dstport", "-e", "udp.length",
+                "-T", "fields", "-e", "udp.srcport", "-e", "udp.dstport", "-e", "udp.length", "-e", "udp.payload",
             ],
             cwd=repo,
         )
         udp_node_sent_lengths: list[int] = []
+        udp_session_tags: list[str] = []
         udp_replies_to_probe_port = 0
         for line in tshark_udp.splitlines():
             parts = line.strip().split("\t")
-            if len(parts) != 3:
+            if len(parts) < 3:
                 continue
             sp, dp, ulen = int(parts[0]), int(parts[1]), int(parts[2])
-            payload_len = ulen - 8  # subtract 8-byte UDP header
+            payload_len = ulen - 8
+            payload_hex = parts[3].replace(":", "") if len(parts) >= 4 else ""
             if sp == udp_port:
                 udp_node_sent_lengths.append(payload_len)
                 if dp == probe_port:
                     udp_replies_to_probe_port += 1
+            if sp != probe_port and dp != probe_port and len(payload_hex) >= 32:
+                udp_session_tags.append(payload_hex[:32])
 
         non_bucket_udp = [x for x in udp_node_sent_lengths if x not in VALID_UDP_WIRE_SIZES]
+        udp_duplicate_tag_count = len(udp_session_tags) - len(set(udp_session_tags))
 
-        # Inspect DNS queries in pcap (IF-9).
-        tshark_dns = run_cmd(
-            ["tshark", "-r", str(pcap_path), "-Y", "dns", "-T", "fields", "-e", "dns.qry.name"],
-            cwd=repo,
-        )
-        dns_queries = [l for l in tshark_dns.splitlines() if l.strip()]
+        tcp_lines = [
+            l for l in run_cmd(
+                ["tshark", "-r", str(pcap_path), "-Y", "tcp", "-T", "fields", "-e", "frame.number"],
+                cwd=repo,
+            ).splitlines()
+            if l.strip()
+        ]
+        http_lines = [
+            l for l in run_cmd(
+                ["tshark", "-r", str(pcap_path), "-Y", "http", "-T", "fields", "-e", "frame.number"],
+                cwd=repo,
+            ).splitlines()
+            if l.strip()
+        ]
+        ws_payload_lines = [
+            l.strip() for l in run_cmd(
+                ["tshark", "-r", str(pcap_path), "-Y", "websocket", "-T", "fields", "-e", "data.len", "-e", "data.data"],
+                cwd=repo,
+            ).splitlines()
+            if l.strip()
+        ]
+        ws_l2_sizes: list[int] = []
+        for line in ws_payload_lines:
+            parts = line.split("\t")
+            if not parts[0]:
+                continue
+            plen = int(parts[0])
+            raw_hex = parts[1].replace(":", "") if len(parts) >= 2 else ""
+            if plen >= 256:
+                if raw_hex.startswith("02") and plen > 33 and is_valid_l2_bucket(plen - 33):
+                    ws_l2_sizes.append(plen - 33)
+                else:
+                    ws_l2_sizes.append(plen)
+        ws_non_bucket = [x for x in ws_l2_sizes if not is_valid_l2_bucket(x)]
 
-        # Verify encrypted store at rest has zero plaintext prompt and mode 0600 (IF-8).
+        dns_queries = [
+            l for l in run_cmd(
+                ["tshark", "-r", str(pcap_path), "-Y", "dns", "-T", "fields", "-e", "dns.qry.name"],
+                cwd=repo,
+            ).splitlines()
+            if l.strip()
+        ]
+        non_loopback = [
+            l for l in run_cmd(
+                ["tshark", "-r", str(pcap_path), "-Y", "ip && (ip.src != 127.0.0.1 || ip.dst != 127.0.0.1)", "-T", "fields", "-e", "ip.dst"],
+                cwd=repo,
+            ).splitlines()
+            if l.strip()
+        ]
+
         store_files = list(store_dir.glob("*.enc.jsonl"))
         store_plaintext_leak = False
         store_bad_perms = False
@@ -285,17 +454,28 @@ def main() -> int:
         passed = (
             udp_probe_reply_bytes == 0
             and udp_replies_to_probe_port == 0
-            and "ACK:lab-udp-1:PCERT_LAB_SECRET_UDP_PROMPT_42" in udp_reply
-            and "ACK:lab-2hop-1:PCERT_LAB_SECRET_2HOP_PROMPT_99" in relay_reply
+            and len(udp_node_sent_lengths) >= 5
+            and len(non_bucket_udp) == 0
+            and len(udp_session_tags) >= 8
+            and udp_duplicate_tag_count == 0
+            and len(tcp_lines) > 0
+            and len(http_lines) >= 200
+            and len(ws_payload_lines) >= 10
+            and len(ws_l2_sizes) >= 8
+            and len(ws_non_bucket) == 0
             and http_404_count == 100
             and len(http_custom_headers) == 0
             and len(forbidden_hits) == 0
-            and len(udp_node_sent_lengths) > 0
-            and len(non_bucket_udp) == 0
             and len(dns_queries) == 0
+            and len(non_loopback) == 0
             and len(store_files) == 1
             and not store_plaintext_leak
             and not store_bad_perms
+            and "ACK:lab-udp-1:PCERT_LAB_SECRET_UDP_PROMPT_42" in udp_reply
+            and "ACK:lab-2hop-1:PCERT_LAB_SECRET_2HOP_PROMPT_99" in relay_reply
+            and "ACK:lab-tier2-1:PCERT_LAB_SECRET_TIER2_ONION_77" in tier2_reply
+            and socks_state["atyp"] == 0x03
+            and str(socks_state["domain"]).endswith(".onion")
         )
 
         report = {
@@ -304,22 +484,33 @@ def main() -> int:
             "pcap_path": str(pcap_path),
             "pcap_sha256": sha256_file(pcap_path),
             "pcap_bytes": len(raw_pcap),
+            "tcp_frame_count": len(tcp_lines),
+            "http_frame_count": len(http_lines),
+            "ws_frame_count": len(ws_payload_lines),
+            "ws_l2_frame_count": len(ws_l2_sizes),
+            "ws_l2_sizes_unique": sorted(set(ws_l2_sizes)),
+            "ws_non_bucket_count": len(ws_non_bucket),
             "udp_probes_sent": 1000,
             "udp_probe_reply_bytes": udp_probe_reply_bytes,
             "udp_replies_to_probe_port_in_pcap": udp_replies_to_probe_port,
             "udp_node_datagram_count": len(udp_node_sent_lengths),
             "udp_node_datagram_sizes_unique": sorted(set(udp_node_sent_lengths)),
             "udp_non_bucket_count": len(non_bucket_udp),
+            "udp_session_tag_count": len(udp_session_tags),
+            "udp_duplicate_tag_count": udp_duplicate_tag_count,
             "http_probes_sent": 100,
             "http_404_count": http_404_count,
             "http_custom_headers": http_custom_headers,
             "forbidden_wire_token_hits": forbidden_hits,
             "dns_queries_in_pcap": len(dns_queries),
+            "non_loopback_packets": len(non_loopback),
             "store_files": len(store_files),
             "store_plaintext_leak": store_plaintext_leak,
             "store_bad_perms": store_bad_perms,
             "udp_turn_verified": "ACK:lab-udp-1:PCERT_LAB_SECRET_UDP_PROMPT_42" in udp_reply,
             "two_hop_relay_turn_verified": "ACK:lab-2hop-1:PCERT_LAB_SECRET_2HOP_PROMPT_99" in relay_reply,
+            "tier2_turn_verified": "ACK:lab-tier2-1:PCERT_LAB_SECRET_TIER2_ONION_77" in tier2_reply,
+            "tier2_socks5_atyp_domain": socks_state["atyp"] == 0x03,
         }
         report_path = out_dir / "stage4_audit.json"
         report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

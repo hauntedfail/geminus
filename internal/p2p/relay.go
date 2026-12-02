@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,12 +43,14 @@ type slotChannel struct {
 // It stores zero accounts, zero peer names, zero static NodeIDs, zero group keys,
 // zero decryption keys, and zero persistent disk logs.
 type BlindRelayServer struct {
-	mu              sync.Mutex
-	slots           map[[RelaySlotSize]byte]*slotChannel
-	AllowHopForward bool
-	HopTLSConfig    *tls.Config
-	Observer        RelayObserver
-	Path            string // neutral path, default "/v1/events"
+	mu               sync.Mutex
+	slots            map[[RelaySlotSize]byte]*slotChannel
+	AllowHopForward  bool
+	AllowLoopbackHop bool     // Must remain false in production; opt-in for loopback labs only (F3).
+	AllowedHopHosts  []string // Optional explicit allowlist of hop-2 host[:port] targets.
+	HopTLSConfig     *tls.Config
+	Observer         RelayObserver
+	Path             string // neutral path, default "/v1/events"
 }
 
 // NewBlindRelayServer creates a stateless zero-ID blind relay HTTP handler.
@@ -137,7 +141,92 @@ func (s *BlindRelayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func isBlockedSSRFIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		cgnatPrefix.Contains(addr)
+}
+
+// ValidateHopTarget enforces SSRF protection for 2-hop relay splicing (F3):
+// rejects plaintext ws:// and loopback/private/link-local/CGNAT/ULA targets
+// unless AllowLoopbackHop is explicitly enabled for local test labs, and
+// enforces AllowedHopHosts when configured.
+func (s *BlindRelayServer) ValidateHopTarget(nextURL string) error {
+	u, err := url.Parse(strings.TrimSpace(nextURL))
+	if err != nil || u.Host == "" || u.User != nil {
+		return ErrBearerFailed
+	}
+	host := u.Hostname()
+	if host == "" {
+		return ErrBearerFailed
+	}
+	if len(s.AllowedHopHosts) > 0 {
+		matched := false
+		for _, allowed := range s.AllowedHopHosts {
+			a := strings.TrimSpace(allowed)
+			if strings.EqualFold(a, u.Host) || strings.EqualFold(a, host) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return ErrBearerFailed
+		}
+	}
+	isLoopbackName := strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
+	switch u.Scheme {
+	case "wss", "https":
+		// Allowed; validate resolved IPs below.
+	case "ws", "http":
+		if !s.AllowLoopbackHop || !isLoopbackName {
+			return ErrBearerFailed
+		}
+	default:
+		return ErrBearerFailed
+	}
+
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedSSRFIP(ip) {
+			if s.AllowLoopbackHop && ip.IsLoopback() {
+				return nil
+			}
+			return ErrBearerFailed
+		}
+		return nil
+	}
+	if isLoopbackName {
+		if s.AllowLoopbackHop {
+			return nil
+		}
+		return ErrBearerFailed
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil || len(ips) == 0 {
+		return ErrBearerFailed
+	}
+	for _, ip := range ips {
+		if isBlockedSSRFIP(ip) {
+			return ErrBearerFailed
+		}
+	}
+	return nil
+}
+
 func (s *BlindRelayServer) handleHopForward(clientWS *wsConn, nextURL string) {
+	if err := s.ValidateHopTarget(nextURL); err != nil {
+		return
+	}
 	hop2, err := dialWS(nextURL, s.HopTLSConfig)
 	if err != nil {
 		return

@@ -51,6 +51,8 @@ type UDPPeerEndpoint struct {
 
 	mu            sync.Mutex
 	sendIntroRoot [32]byte
+	sendIntroDir  byte
+	sendIntroSlot uint32
 	sendDemuxRoot [32]byte
 	sendDir       byte
 	sendSlot      uint32
@@ -65,8 +67,9 @@ type UDPPeerEndpoint struct {
 	silentDrops atomic.Uint64
 }
 
-// NewUDPPeerEndpoint binds a local UDP socket configured with a pairwise static
-// introduction tag for remotePeer. Zero cleartext PeerID or group secret is used.
+// NewUDPPeerEndpoint binds a local UDP socket configured with directional,
+// per-chunk one-time pairwise handshake introduction tags for remotePeer.
+// Zero cleartext PeerID, zero group secret, and zero tag/mask reuse across packets (F2).
 func NewUDPPeerEndpoint(
 	listenAddr string,
 	remoteAddr string,
@@ -81,10 +84,19 @@ func NewUDPPeerEndpoint(
 	if err != nil {
 		return nil, err
 	}
+	// Caller with remoteAddr != "" acts as initiator (sends DirHandshakeInitToResp,
+	// expects DirHandshakeRespToInit); listener acts as responder (inverse).
+	sendIntroDir := p2pcrypto.DirHandshakeRespToInit
+	recvIntroDir := p2pcrypto.DirHandshakeInitToResp
+	if remoteAddr != "" {
+		sendIntroDir = p2pcrypto.DirHandshakeInitToResp
+		recvIntroDir = p2pcrypto.DirHandshakeRespToInit
+	}
 	ep := &UDPPeerEndpoint{
 		conn:          conn,
 		tags:          p2pcrypto.NewTagTable(),
 		sendIntroRoot: introSecret,
+		sendIntroDir:  sendIntroDir,
 		peerKey:       peerKey,
 		inFrames:      make(chan []byte, 64),
 		reassembly:    make(map[uint32]*udpReassembly),
@@ -98,7 +110,7 @@ func NewUDPPeerEndpoint(
 		}
 		ep.remoteAddr.Store(raddr)
 	}
-	if err := ep.tags.RegisterStaticEpochTag(peerKey, introSecret, time.Now()); err != nil {
+	if err := ep.tags.RegisterStaticEpochTag(peerKey, introSecret, recvIntroDir, time.Now()); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -147,7 +159,9 @@ func (u *UDPPeerEndpoint) nextSendTag() (p2pcrypto.DemuxTag, error) {
 	defer u.mu.Unlock()
 	ep := p2pcrypto.CurrentDemuxEpoch(time.Now())
 	if !u.useSessionTag {
-		return p2pcrypto.DeriveHandshakeDemuxTag(u.sendIntroRoot, ep)
+		slot := u.sendIntroSlot
+		u.sendIntroSlot++
+		return p2pcrypto.DeriveHandshakeDemuxTag(u.sendIntroRoot, u.sendIntroDir, ep, slot)
 	}
 	slot := u.sendSlot
 	u.sendSlot++

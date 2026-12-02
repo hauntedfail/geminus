@@ -3,7 +3,9 @@ package p2p
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/hkdf"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
@@ -112,12 +114,22 @@ func runCLIRelay(ctx context.Context, args []string, stdout io.Writer) error {
 	certFile := fs.String("tls-cert", "", "TLS certificate path (PEM)")
 	keyFile := fs.String("tls-key", "", "TLS private key path (PEM)")
 	allowHop := fs.Bool("allow-hop-forward", false, "allow 2-hop blind relay splicing")
+	allowLoopbackHop := fs.Bool("allow-loopback-hop", false, "allow loopback/ws hop-2 targets (local testing only)")
+	hopAllowlist := fs.String("hop-allowlist", "", "optional comma-separated list of allowed hop-2 host[:port] targets")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
 	relaySrv := NewBlindRelayServer(*path)
 	relaySrv.AllowHopForward = *allowHop
+	relaySrv.AllowLoopbackHop = *allowLoopbackHop
+	if strings.TrimSpace(*hopAllowlist) != "" {
+		for _, item := range strings.Split(*hopAllowlist, ",") {
+			if s := strings.TrimSpace(item); s != "" {
+				relaySrv.AllowedHopHosts = append(relaySrv.AllowedHopHosts, s)
+			}
+		}
+	}
 
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
@@ -191,9 +203,11 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 	peerPubPath := fs.String("peer-pub", "", "path to allowlisted client PeerPublic JSON")
 	ownerPubHex := fs.String("owner-pub", "", "owner Ed25519 public key (hex)")
 	udpListen := fs.String("udp-listen", "", "direct UDP listen addr (e.g. 127.0.0.1:0)")
+	tcpListen := fs.String("tcp-listen", "", "Tier 2 local hidden-service TCP stream listen addr (e.g. 127.0.0.1:0)")
 	relayURL := fs.String("relay", "", "blind WSS relay URL")
 	slotInHex := fs.String("slot-in", "", "32-byte hex receive slot for relay mode")
 	slotOutHex := fs.String("slot-out", "", "32-byte hex send slot for relay mode")
+	tierNum := fs.Int("tier", 1, "P-CERT privacy tier (1 or 2)")
 	storeDir := fs.String("store-dir", "", "optional encrypted local store dir")
 	echoCmd := fs.String("exec", "", "optional command to run per prompt (default: synthetic stream)")
 	emitCover := fs.Bool("cover", false, "emit constant-cadence cover ticks during turns")
@@ -216,10 +230,21 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 
 	var store *p2pwire.LocalStore
 	if *storeDir != "" {
-		store, err = p2pwire.OpenLocalStore(*storeDir, localID.SignPriv.Seed())
+		// F4: Domain-separated HKDF-SHA256 symmetric key (never reuse raw Ed25519 seed directly).
+		storeKey, err := hkdf.Key(sha256.New, localID.SignPriv.Seed(), nil, "p2p-local-store-v1", 32)
 		if err != nil {
 			return err
 		}
+		defer p2pcrypto.Zeroize(storeKey)
+		store, err = p2pwire.OpenLocalStore(*storeDir, storeKey)
+		if err != nil {
+			return err
+		}
+	}
+
+	tier := p2pwire.ModeP2PPrivacyTier1
+	if *tierNum == 2 {
+		tier = p2pwire.ModeP2PPrivacyTier2
 	}
 
 	var bearer FrameConn
@@ -235,6 +260,19 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 		defer func() { _ = udpEP.Close() }()
 		fmt.Fprintf(stdout, "READY UDP %s\n", udpEP.LocalAddr().String())
 		bearer = udpEP
+	} else if *tcpListen != "" {
+		ln, err := net.Listen("tcp", *tcpListen)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = ln.Close() }()
+		fmt.Fprintf(stdout, "READY TCP %s\n", ln.Addr().String())
+		rawConn, err := ln.Accept()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rawConn.Close() }()
+		bearer = WrapStreamFrameConn(rawConn)
 	} else if *relayURL != "" {
 		slotIn, err := parseCLISlotHex(*slotInHex)
 		if err != nil {
@@ -252,10 +290,10 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 		fmt.Fprintf(stdout, "READY RELAY\n")
 		bearer = rc
 	} else {
-		return errors.New("specify either --udp-listen or --relay")
+		return errors.New("specify --udp-listen, --tcp-listen, or --relay")
 	}
 
-	ep, err := AcceptSession(ctx, bearer, localID, []p2pcrypto.PeerPublic{clientPub}, p2pwire.ModeP2PPrivacyTier1, store)
+	ep, err := AcceptSession(ctx, bearer, localID, []p2pcrypto.PeerPublic{clientPub}, tier, store)
 	if err != nil {
 		return err
 	}

@@ -15,15 +15,17 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
-	wsGUID       = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	wsOpBinary   = 0x2
-	wsOpClose    = 0x8
-	wsOpPing     = 0x9
-	wsOpPong     = 0xA
-	wsMaxPayload = 2 << 20 // 2 MiB
+	wsGUID        = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	wsOpBinary    = 0x2
+	wsOpClose     = 0x8
+	wsOpPing      = 0x9
+	wsOpPong      = 0xA
+	wsMaxPayload  = 2 << 20 // 2 MiB
+	wsDialTimeout = 10 * time.Second
 )
 
 var (
@@ -61,6 +63,7 @@ func dialWS(rawURL string, tlsCfg *tls.Config) (*wsConn, error) {
 		}
 	}
 	var conn net.Conn
+	dialer := &net.Dialer{Timeout: wsDialTimeout}
 	switch u.Scheme {
 	case "wss", "https":
 		cfg := &tls.Config{MinVersion: tls.VersionTLS13}
@@ -73,13 +76,13 @@ func dialWS(rawURL string, tlsCfg *tls.Config) (*wsConn, error) {
 		if cfg.ServerName == "" {
 			cfg.ServerName = u.Hostname()
 		}
-		conn, err = tls.Dial("tcp", host, cfg)
+		conn, err = tls.DialWithDialer(dialer, "tcp", host, cfg)
 	case "ws", "http":
 		h := u.Hostname()
 		if h != "127.0.0.1" && h != "localhost" && h != "::1" {
 			return nil, errors.New("p2p: plaintext ws permitted on loopback only")
 		}
-		conn, err = net.Dial("tcp", host)
+		conn, err = dialer.Dial("tcp", host)
 	default:
 		return nil, fmt.Errorf("p2p: unsupported relay scheme %q", u.Scheme)
 	}

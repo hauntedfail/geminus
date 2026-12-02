@@ -16,6 +16,12 @@ const (
 	DemuxEpochDuration = 5 * time.Minute
 	// DemuxWindowSlots is the lookahead tag window per peer per epoch.
 	DemuxWindowSlots = 128
+
+	// Distinct directional bytes prevent bidirectional tag/mask reuse during handshakes.
+	DirHandshakeInitToResp byte = 0
+	DirSessionInitToResp   byte = 1
+	DirSessionRespToInit   byte = 2
+	DirHandshakeRespToInit byte = 3
 )
 
 var (
@@ -27,7 +33,7 @@ var (
 type DemuxTag [DemuxTagSize]byte
 
 // DeriveDemuxTag computes a Briar/Bramble BTP-style rotating ephemeral demux tag
-// from a pairwise secret, direction byte, time epoch, and slot index.
+// from a pairwise secret, direction byte, time epoch, and per-datagram slot index.
 func DeriveDemuxTag(demuxRoot [32]byte, dir byte, epoch uint64, slot uint32) (DemuxTag, error) {
 	var tag DemuxTag
 	var salt [13]byte
@@ -43,11 +49,11 @@ func DeriveDemuxTag(demuxRoot [32]byte, dir byte, epoch uint64, slot uint32) (De
 	return tag, nil
 }
 
-// DeriveHandshakeDemuxTag computes a rotating epoch-bound introduction tag from
-// a pairwise static shared secret so even handshake msg1 carries zero cleartext
-// PeerID and supports O(1) Silent Drop.
-func DeriveHandshakeDemuxTag(pairShared [32]byte, epoch uint64) (DemuxTag, error) {
-	return DeriveDemuxTag(pairShared, 0, epoch, 0)
+// DeriveHandshakeDemuxTag computes a directional, per-chunk one-time introduction
+// tag from a pairwise static shared secret so every handshake UDP datagram carries
+// a distinct 16-byte tag with zero tag or header-mask reuse (F2).
+func DeriveHandshakeDemuxTag(pairShared [32]byte, dir byte, epoch uint64, slot uint32) (DemuxTag, error) {
+	return DeriveDemuxTag(pairShared, dir, epoch, slot)
 }
 
 // PairStaticIntroSecret derives the pairwise static shared secret used exclusively
@@ -89,6 +95,7 @@ type tagEntry struct {
 	peerKey string
 	slot    uint32
 	oneTime bool
+	isIntro bool
 }
 
 type peerTagState struct {
@@ -105,6 +112,7 @@ type TagTable struct {
 	mu    sync.Mutex
 	tags  map[DemuxTag]tagEntry
 	peers map[string]*peerTagState
+	nowFn func() time.Time
 }
 
 // NewTagTable creates an empty O(1) rotating demux table.
@@ -112,12 +120,14 @@ func NewTagTable() *TagTable {
 	return &TagTable{
 		tags:  make(map[DemuxTag]tagEntry),
 		peers: make(map[string]*peerTagState),
+		nowFn: time.Now,
 	}
 }
 
-// RegisterStaticEpochTag registers a rotating epoch tag (grace window: epoch-1, epoch, epoch+1)
-// for handshake introduction packets from an allowlisted peer.
-func (t *TagTable) RegisterStaticEpochTag(peerKey string, pairShared [32]byte, now time.Time) error {
+// RegisterStaticEpochTag registers a directional window of one-time rotating
+// handshake tags (slots 0..DemuxWindowSlots-1 across epoch-1..epoch+1) so every
+// handshake chunk has a unique tag and cannot be replayed or correlated.
+func (t *TagTable) RegisterStaticEpochTag(peerKey string, pairShared [32]byte, recvDir byte, now time.Time) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	ep := CurrentDemuxEpoch(now)
@@ -125,11 +135,14 @@ func (t *TagTable) RegisterStaticEpochTag(peerKey string, pairShared [32]byte, n
 		if int64(ep)+delta < 0 {
 			continue
 		}
-		tag, err := DeriveHandshakeDemuxTag(pairShared, uint64(int64(ep)+delta))
-		if err != nil {
-			return err
+		targetEp := uint64(int64(ep) + delta)
+		for slot := uint32(0); slot < DemuxWindowSlots; slot++ {
+			tag, err := DeriveHandshakeDemuxTag(pairShared, recvDir, targetEp, slot)
+			if err != nil {
+				return err
+			}
+			t.tags[tag] = tagEntry{peerKey: peerKey, slot: slot, oneTime: true, isIntro: true}
 		}
-		t.tags[tag] = tagEntry{peerKey: peerKey, oneTime: false}
 	}
 	return nil
 }
@@ -168,8 +181,20 @@ func (t *TagTable) populateLocked(st *peerTagState, from, count uint32) error {
 	return nil
 }
 
-// Lookup resolves a 16-byte incoming tag in O(1). For one-time session tags, it
-// consumes the tag (preventing replay at the outer UDP layer) and slides the window forward.
+// refreshEpochsLocked rolls active peer session tag tables forward whenever
+// wall-clock time crosses a 5-minute BTP epoch boundary (F6.2).
+func (t *TagTable) refreshEpochsLocked() {
+	curEp := CurrentDemuxEpoch(t.nowFn())
+	for _, st := range t.peers {
+		if curEp > st.epoch {
+			st.epoch = curEp
+			_ = t.populateLocked(st, st.baseSlot, DemuxWindowSlots)
+		}
+	}
+}
+
+// Lookup resolves a 16-byte incoming tag in O(1), consuming one-time tags to
+// prevent outer UDP replay and sliding both slot and epoch windows forward.
 // Returns ErrUnknownDemuxTag on miss so callers perform immediate Silent Drop.
 func (t *TagTable) Lookup(raw []byte) (string, error) {
 	if len(raw) < DemuxTagSize {
@@ -182,18 +207,28 @@ func (t *TagTable) Lookup(raw []byte) (string, error) {
 	defer t.mu.Unlock()
 	ent, ok := t.tags[tag]
 	if !ok {
-		return "", ErrUnknownDemuxTag
+		t.refreshEpochsLocked()
+		ent, ok = t.tags[tag]
+		if !ok {
+			return "", ErrUnknownDemuxTag
+		}
 	}
 	if ent.oneTime {
 		delete(t.tags, tag)
-		if st := t.peers[ent.peerKey]; st != nil && ent.slot+DemuxWindowSlots/2 > st.baseSlot+DemuxWindowSlots {
-			nextStart := st.baseSlot + DemuxWindowSlots
-			advance := (ent.slot + DemuxWindowSlots/2) - nextStart + 1
-			if advance > DemuxWindowSlots {
-				advance = DemuxWindowSlots
+		if !ent.isIntro {
+			if st := t.peers[ent.peerKey]; st != nil && ent.slot+DemuxWindowSlots/2 > st.baseSlot+DemuxWindowSlots {
+				nextStart := st.baseSlot + DemuxWindowSlots
+				advance := (ent.slot + DemuxWindowSlots/2) - nextStart + 1
+				if advance > DemuxWindowSlots {
+					advance = DemuxWindowSlots
+				}
+				curEp := CurrentDemuxEpoch(t.nowFn())
+				if curEp > st.epoch {
+					st.epoch = curEp
+				}
+				_ = t.populateLocked(st, nextStart, advance)
+				st.baseSlot += advance
 			}
-			_ = t.populateLocked(st, nextStart, advance)
-			st.baseSlot += advance
 		}
 	}
 	return ent.peerKey, nil
