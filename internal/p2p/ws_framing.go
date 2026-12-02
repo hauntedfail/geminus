@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/tls"
@@ -13,8 +14,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -47,21 +50,53 @@ func computeWSAccept(key string) string {
 	return base64.StdEncoding.EncodeToString(h.Sum(nil))
 }
 
+func dialTCPPinned(ctx context.Context, dialer *net.Dialer, hostPort, port string, pinnedIPs []net.IP) (net.Conn, error) {
+	if len(pinnedIPs) == 0 {
+		return dialer.DialContext(ctx, "tcp", hostPort)
+	}
+	var lastErr error
+	for _, ip := range pinnedIPs {
+		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = ErrBearerFailed
+	}
+	return nil, lastErr
+}
+
 // dialWS opens a standard RFC 6455 WebSocket over TLS 1.3 (or loopback HTTP for tests)
 // with neutral browser-like headers and ZERO custom protocol headers (IF-3).
 func dialWS(rawURL string, tlsCfg *tls.Config) (*wsConn, error) {
+	return dialWSContext(context.Background(), rawURL, tlsCfg, nil)
+}
+
+// dialWSContext opens a standard RFC 6455 WebSocket honoring ctx cancellation.
+// When pinnedIPs is non-empty, DialContext connects strictly to those pre-validated
+// IP addresses (preventing DNS-rebinding TOCTOU) while preserving the original
+// hostname for TLS ServerName verification and the HTTP Host header.
+func dialWSContext(ctx context.Context, rawURL string, tlsCfg *tls.Config, pinnedIPs []net.IP) (*wsConn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
 	}
-	host := u.Host
-	if !strings.Contains(host, ":") {
+	hostname := u.Hostname()
+	port := u.Port()
+	if port == "" {
 		if u.Scheme == "wss" || u.Scheme == "https" {
-			host += ":443"
+			port = "443"
 		} else {
-			host += ":80"
+			port = "80"
 		}
 	}
+	hostPort := net.JoinHostPort(hostname, port)
+
 	var conn net.Conn
 	dialer := &net.Dialer{Timeout: wsDialTimeout}
 	switch u.Scheme {
@@ -74,20 +109,46 @@ func dialWS(rawURL string, tlsCfg *tls.Config) (*wsConn, error) {
 			}
 		}
 		if cfg.ServerName == "" {
-			cfg.ServerName = u.Hostname()
+			cfg.ServerName = hostname
 		}
-		conn, err = tls.DialWithDialer(dialer, "tcp", host, cfg)
+		rawConn, dialErr := dialTCPPinned(ctx, dialer, hostPort, port, pinnedIPs)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		tlsConn := tls.Client(rawConn, cfg)
+		if hsErr := tlsConn.HandshakeContext(ctx); hsErr != nil {
+			_ = rawConn.Close()
+			return nil, hsErr
+		}
+		conn = tlsConn
 	case "ws", "http":
-		h := u.Hostname()
-		if h != "127.0.0.1" && h != "localhost" && h != "::1" {
+		if len(pinnedIPs) > 0 {
+			for _, ip := range pinnedIPs {
+				if !ip.IsLoopback() {
+					return nil, errors.New("p2p: plaintext ws permitted on loopback only")
+				}
+			}
+		} else if hostname != "127.0.0.1" && hostname != "localhost" && hostname != "::1" {
 			return nil, errors.New("p2p: plaintext ws permitted on loopback only")
 		}
-		conn, err = dialer.Dial("tcp", host)
+		conn, err = dialTCPPinned(ctx, dialer, hostPort, port, pinnedIPs)
+		if err != nil {
+			return nil, err
+		}
 	default:
 		return nil, fmt.Errorf("p2p: unsupported relay scheme %q", u.Scheme)
 	}
-	if err != nil {
-		return nil, err
+
+	stopUpgrade := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+		_ = conn.Close()
+	})
+	defer stopUpgrade()
+	hasUpgradeDL := false
+	if dl, ok := ctx.Deadline(); ok {
+		hasUpgradeDL = true
+		_ = conn.SetDeadline(dl)
+		defer func() { _ = conn.SetDeadline(time.Time{}) }()
 	}
 
 	var keyRaw [16]byte
@@ -107,6 +168,12 @@ func dialWS(rawURL string, tlsCfg *tls.Config) (*wsConn, error) {
 	)
 	if _, err := io.WriteString(conn, req); err != nil {
 		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if hasUpgradeDL && errors.Is(err, os.ErrDeadlineExceeded) {
+			return nil, context.DeadlineExceeded
+		}
 		return nil, err
 	}
 
@@ -114,6 +181,12 @@ func dialWS(rawURL string, tlsCfg *tls.Config) (*wsConn, error) {
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
 	if err != nil {
 		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if hasUpgradeDL && errors.Is(err, os.ErrDeadlineExceeded) {
+			return nil, context.DeadlineExceeded
+		}
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusSwitchingProtocols ||
@@ -121,6 +194,13 @@ func dialWS(rawURL string, tlsCfg *tls.Config) (*wsConn, error) {
 		resp.Header.Get("Sec-WebSocket-Accept") != computeWSAccept(wsKey) {
 		_ = conn.Close()
 		return nil, ErrWSProtocol
+	}
+	if !stopUpgrade() {
+		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, ErrClosed
 	}
 	return &wsConn{conn: conn, br: br, client: true}, nil
 }
@@ -162,15 +242,48 @@ func upgradeWS(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 }
 
 func (c *wsConn) WriteBinary(payload []byte) error {
-	return c.writeFrame(wsOpBinary, payload)
+	return c.writeFrameContext(context.Background(), wsOpBinary, payload)
+}
+
+func (c *wsConn) WriteBinaryContext(ctx context.Context, payload []byte) error {
+	return c.writeFrameContext(ctx, wsOpBinary, payload)
 }
 
 func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
+	return c.writeFrameContext(context.Background(), opcode, payload)
+}
+
+func (c *wsConn) writeFrameContext(ctx context.Context, opcode byte, payload []byte) error {
 	if len(payload) > wsMaxPayload {
 		return ErrOversizedFrame
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	var cancelled atomic.Bool
+	stop := context.AfterFunc(ctx, func() {
+		cancelled.Store(true)
+		_ = c.conn.SetWriteDeadline(time.Now())
+		_ = c.conn.Close()
+	})
+	defer stop()
+
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		_ = c.conn.Close()
+		return err
+	}
+	hasDeadline := false
+	if dl, ok := ctx.Deadline(); ok {
+		hasDeadline = true
+		_ = c.conn.SetWriteDeadline(dl)
+	}
 
 	var hdr [14]byte
 	hdr[0] = 0x80 | (opcode & 0x0f)
@@ -195,27 +308,58 @@ func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
 	var mask [4]byte
 	if c.client {
 		if _, err := rand.Read(mask[:]); err != nil {
+			if hasDeadline && !cancelled.Load() {
+				_ = c.conn.SetWriteDeadline(time.Time{})
+			}
 			return err
 		}
 		copy(hdr[n:n+4], mask[:])
 		n += 4
 	}
-	if _, err := c.conn.Write(hdr[:n]); err != nil {
+
+	writeErr := func() error {
+		if _, err := c.conn.Write(hdr[:n]); err != nil {
+			return err
+		}
+		if len(payload) == 0 {
+			return nil
+		}
+		if !c.client {
+			_, err := c.conn.Write(payload)
+			return err
+		}
+		masked := make([]byte, len(payload))
+		for i := range payload {
+			masked[i] = payload[i] ^ mask[i&3]
+		}
+		_, err := c.conn.Write(masked)
 		return err
+	}()
+
+	stopped := stop()
+	if writeErr != nil {
+		// Close connection on any write failure or cancellation so a partial
+		// WebSocket frame can never corrupt a reused stream (#15).
+		_ = c.conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if hasDeadline && errors.Is(writeErr, os.ErrDeadlineExceeded) {
+			return context.DeadlineExceeded
+		}
+		return writeErr
 	}
-	if len(payload) == 0 {
-		return nil
+	if !stopped || cancelled.Load() {
+		_ = c.conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return ErrClosed
 	}
-	if !c.client {
-		_, err := c.conn.Write(payload)
-		return err
+	if hasDeadline {
+		_ = c.conn.SetWriteDeadline(time.Time{})
 	}
-	masked := make([]byte, len(payload))
-	for i := range payload {
-		masked[i] = payload[i] ^ mask[i&3]
-	}
-	_, err := c.conn.Write(masked)
-	return err
+	return nil
 }
 
 func (c *wsConn) ReadBinary() ([]byte, error) {

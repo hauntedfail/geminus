@@ -126,7 +126,9 @@ type storedIdentity struct {
 	KEMSeed  string `json:"kem_seed"`
 }
 
-// SaveIdentity persists a PeerIdentity atomically with 0700 dir and 0600 file modes.
+// SaveIdentity persists a PeerIdentity atomically with 0600 / owner-only ACL
+// file protection. Missing parent directories are created with 0700 mode;
+// existing parent directories are left unmodified.
 func SaveIdentity(path string, id *PeerIdentity) error {
 	if id == nil || len(id.SignPriv) != ed25519.PrivateKeySize || id.DHPriv == nil || id.KEMPriv == nil {
 		return ErrInvalidIdentity
@@ -134,9 +136,6 @@ func SaveIdentity(path string, id *PeerIdentity) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, IdentityDirMode); err != nil {
 		return fmt.Errorf("p2pcrypto: create key dir: %w", err)
-	}
-	if err := os.Chmod(dir, IdentityDirMode); err != nil {
-		return fmt.Errorf("p2pcrypto: chmod key dir: %w", err)
 	}
 	rec := storedIdentity{
 		Version:  1,
@@ -150,40 +149,41 @@ func SaveIdentity(path string, id *PeerIdentity) error {
 	}
 	defer Zeroize(data)
 
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, IdentityFileMode)
+	f, err := os.CreateTemp(dir, ".p2p-id-*.tmp")
 	if err != nil {
-		return fmt.Errorf("p2pcrypto: open temp key file: %w", err)
+		return fmt.Errorf("p2pcrypto: create temp key file: %w", err)
+	}
+	tmp := f.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmp)
+		}
+	}()
+
+	if err := restrictIdentityFilePermissions(tmp); err != nil {
+		_ = f.Close()
+		return err
 	}
 	_, writeErr := f.Write(data)
 	closeErr := f.Close()
 	if writeErr != nil {
-		_ = os.Remove(tmp)
 		return fmt.Errorf("p2pcrypto: write key file: %w", writeErr)
 	}
 	if closeErr != nil {
-		_ = os.Remove(tmp)
 		return fmt.Errorf("p2pcrypto: close key file: %w", closeErr)
 	}
-	if err := os.Chmod(tmp, IdentityFileMode); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("p2pcrypto: chmod key file: %w", err)
-	}
 	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
 		return fmt.Errorf("p2pcrypto: install key file: %w", err)
 	}
+	renamed = true
 	return nil
 }
 
-// LoadIdentity loads a PeerIdentity and refuses files readable by group/others.
+// LoadIdentity loads a PeerIdentity and refuses files accessible to other users.
 func LoadIdentity(path string) (*PeerIdentity, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("p2pcrypto: stat key file: %w", err)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return nil, ErrInsecureFileMode
+	if err := checkIdentityFilePermissions(path); err != nil {
+		return nil, err
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {

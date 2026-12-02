@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/hauntedfail/geminus/internal/p2pcrypto"
@@ -16,13 +17,14 @@ import (
 // Double Ratchet + strict bucket padding), and Layer 3 (canonical Ed25519
 // owner-authority records + fail-closed policy + encrypted LocalStore).
 type Endpoint struct {
-	Bearer     FrameConn
-	Session    *p2pcrypto.Session
-	LocalID    *p2pcrypto.PeerIdentity
-	RemotePub  p2pcrypto.PeerPublic
-	Policy     *p2pwire.Policy
-	Store      *p2pwire.LocalStore
-	DemuxRoot  [32]byte
+	Bearer    FrameConn
+	Session   *p2pcrypto.Session
+	LocalID   *p2pcrypto.PeerIdentity
+	RemotePub p2pcrypto.PeerPublic
+	Policy    *p2pwire.Policy
+	Store     *p2pwire.LocalStore
+	DemuxRoot [32]byte
+	sendMu    sync.Mutex
 }
 
 // DialSession performs a Hybrid PQ Noise_IK initiator handshake over bearer,
@@ -87,6 +89,9 @@ func AcceptSession(
 		return nil, p2pwire.ErrFailClosed
 	}
 	pol := p2pwire.NewPolicy(tier)
+	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
+		udp.ResetHandshakeTags()
+	}
 	msg1, err := bearer.RecvFrame(ctx)
 	if err != nil {
 		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
@@ -118,6 +123,8 @@ func AcceptSession(
 
 // SendEncrypted seals payload into a strictly bucket-padded Layer 2 frame and sends it.
 func (e *Endpoint) SendEncrypted(ctx context.Context, streamClass, kind uint8, payload []byte) error {
+	e.sendMu.Lock()
+	defer e.sendMu.Unlock()
 	frame, err := e.Session.Seal(streamClass, kind, payload)
 	if err != nil {
 		return err

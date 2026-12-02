@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -202,6 +203,82 @@ func TestEncryptedLocalStoreAtRestAndPermissions(t *testing.T) {
 	}
 	if _, err := st.ReadAll("sess-alpha"); err != ErrStorePermission {
 		t.Fatalf("permissive store file must fail with ErrStorePermission, got %v", err)
+	}
+}
+
+func TestLocalStoreTruncatesPartialWriteFailure(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sessions-partial")
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+
+	st, err := OpenLocalStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Append("sess-partial", map[string]string{"seq": "1"}); err != nil {
+		t.Fatalf("first Append failed: %v", err)
+	}
+
+	// Simulate a partial write (e.g., ENOSPC mid-line) leaving a truncated JSON prefix.
+	st.writeFn = func(f *os.File, b []byte) (int, error) {
+		partial := b
+		if len(partial) > 12 {
+			partial = b[:12]
+		}
+		n, _ := f.Write(partial)
+		return n, errors.New("simulated ENOSPC")
+	}
+	if err := st.Append("sess-partial", map[string]string{"seq": "2"}); err == nil {
+		t.Fatalf("expected Append error on simulated partial write")
+	}
+
+	// Existing records must remain intact and readable (not ErrStoreCorrupt).
+	recs, err := st.ReadAll("sess-partial")
+	if err != nil {
+		t.Fatalf("ReadAll after partial write failed: %v", err)
+	}
+	if len(recs) != 1 || !bytes.Contains(recs[0], []byte(`"1"`)) {
+		t.Fatalf("unexpected records after rollback: len=%d recs=%q", len(recs), recs)
+	}
+
+	// After space recovers, subsequent Append and ReadAll must succeed cleanly.
+	st.writeFn = nil
+	if err := st.Append("sess-partial", map[string]string{"seq": "2"}); err != nil {
+		t.Fatalf("retry Append failed: %v", err)
+	}
+	recs, err = st.ReadAll("sess-partial")
+	if err != nil {
+		t.Fatalf("ReadAll after retry Append failed: %v", err)
+	}
+	if len(recs) != 2 || !bytes.Contains(recs[0], []byte(`"1"`)) || !bytes.Contains(recs[1], []byte(`"2"`)) {
+		t.Fatalf("unexpected records after retry: len=%d", len(recs))
+	}
+}
+
+func TestLocalStoreNormalizesSessionIDForFileAndAAD(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sessions-norm")
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+
+	st, err := OpenLocalStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Append("sess", map[string]string{"n": "first"}); err != nil {
+		t.Fatalf("Append(sess): %v", err)
+	}
+	if err := st.Append(" sess ", map[string]string{"n": "second"}); err != nil {
+		t.Fatalf("Append(' sess '): %v", err)
+	}
+
+	for _, id := range []string{"sess", " sess ", "	sess\n"} {
+		recs, err := st.ReadAll(id)
+		if err != nil {
+			t.Fatalf("ReadAll(%q) failed: %v", id, err)
+		}
+		if len(recs) != 2 || !bytes.Contains(recs[0], []byte("first")) || !bytes.Contains(recs[1], []byte("second")) {
+			t.Fatalf("ReadAll(%q) mismatch: len=%d", id, len(recs))
+		}
 	}
 }
 

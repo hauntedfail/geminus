@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,9 +29,10 @@ var (
 // rest with RFC 8439 ChaCha20-Poly1305 under strict 0700/0600 permissions (IF-8).
 // Plaintext secrets and prompts never touch disk or error messages.
 type LocalStore struct {
-	mu  sync.Mutex
-	dir string
-	key [e2ee.KeySize]byte
+	mu      sync.Mutex
+	dir     string
+	key     [e2ee.KeySize]byte
+	writeFn func(f *os.File, b []byte) (int, error)
 }
 
 // OpenLocalStore creates or opens an encrypted profile-scoped store directory.
@@ -49,12 +51,12 @@ func OpenLocalStore(dir string, key []byte) (*LocalStore, error) {
 	return s, nil
 }
 
-func (s *LocalStore) sessionFile(sessionID string) (string, error) {
+func (s *LocalStore) sessionFile(sessionID string) (string, string, error) {
 	clean := strings.TrimSpace(sessionID)
 	if clean == "" || strings.ContainsAny(clean, `/\..`) {
-		return "", ErrInvalidEnvelope
+		return "", "", ErrInvalidEnvelope
 	}
-	return filepath.Join(s.dir, clean+".enc.jsonl"), nil
+	return clean, filepath.Join(s.dir, clean+".enc.jsonl"), nil
 }
 
 type encryptedLine struct {
@@ -67,7 +69,7 @@ func (s *LocalStore) Append(sessionID string, record any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	path, err := s.sessionFile(sessionID)
+	cleanID, path, err := s.sessionFile(sessionID)
 	if err != nil {
 		return err
 	}
@@ -85,7 +87,7 @@ func (s *LocalStore) Append(sessionID string, record any) error {
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return err
 	}
-	aad := []byte("p2p-store-v1:" + sessionID)
+	aad := []byte("p2p-store-v1:" + cleanID)
 	ct, err := e2ee.SealAEAD(s.key[:], nonce[:], plain, aad)
 	if err != nil {
 		return err
@@ -103,12 +105,29 @@ func (s *LocalStore) Append(sessionID string, record any) error {
 	if err != nil {
 		return fmt.Errorf("p2pwire: open store file: %w", err)
 	}
-	_, wErr := f.Write(lineBytes)
-	cErr := f.Close()
-	if wErr != nil {
+	info, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return fmt.Errorf("p2pwire: stat store file: %w", statErr)
+	}
+	origSize := info.Size()
+
+	writeFn := s.writeFn
+	if writeFn == nil {
+		writeFn = func(file *os.File, b []byte) (int, error) {
+			return file.Write(b)
+		}
+	}
+	n, wErr := writeFn(f, lineBytes)
+	if wErr != nil || n != len(lineBytes) {
+		_ = f.Truncate(origSize)
+		_ = f.Close()
+		if wErr == nil {
+			wErr = io.ErrShortWrite
+		}
 		return fmt.Errorf("p2pwire: write store file: %w", wErr)
 	}
-	if cErr != nil {
+	if cErr := f.Close(); cErr != nil {
 		return fmt.Errorf("p2pwire: close store file: %w", cErr)
 	}
 	return os.Chmod(path, storeFileMode)
@@ -120,7 +139,7 @@ func (s *LocalStore) ReadAll(sessionID string) ([][]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	path, err := s.sessionFile(sessionID)
+	cleanID, path, err := s.sessionFile(sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +157,7 @@ func (s *LocalStore) ReadAll(sessionID string) ([][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	aad := []byte("p2p-store-v1:" + sessionID)
+	aad := []byte("p2p-store-v1:" + cleanID)
 	var out [][]byte
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
 		if line == "" {

@@ -202,3 +202,142 @@ func TestCompiledGeminisedDirectUDPAndTwoHopRelay(t *testing.T) {
 		t.Fatalf("2-hop node exited with error: %v", err)
 	}
 }
+
+func TestCompiledGeminisedBridgeCmdAndTier2Guardrails(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+	bin := buildGeminised(t)
+	tmp := t.TempDir()
+
+	ownerKey := filepath.Join(tmp, "owner.key")
+	ownerPubOut, err := exec.Command(bin, "owner-keygen", "--out", ownerKey).CombinedOutput()
+	if err != nil {
+		t.Fatalf("owner-keygen: %v\n%s", err, ownerPubOut)
+	}
+	ownerPub := strings.TrimSpace(string(ownerPubOut))
+
+	clientKey := filepath.Join(tmp, "client.key")
+	clientPub := filepath.Join(tmp, "client.pub.json")
+	if out, err := exec.Command(bin, "keygen", "--out", clientKey, "--pub", clientPub).CombinedOutput(); err != nil {
+		t.Fatalf("keygen client: %v\n%s", err, out)
+	}
+
+	peerKey := filepath.Join(tmp, "peer.key")
+	peerPub := filepath.Join(tmp, "peer.pub.json")
+	peerPubHexOut, err := exec.Command(bin, "keygen", "--out", peerKey, "--pub", peerPub).CombinedOutput()
+	if err != nil {
+		t.Fatalf("keygen peer: %v\n%s", err, peerPubHexOut)
+	}
+	peerPubHex := strings.TrimSpace(string(peerPubHexOut))
+
+	// A1 / #22: compiled geminised MUST reject --tier 2 --udp-listen with non-zero exit code.
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "tier2-udp-listen",
+			args: []string{"node", "--identity", peerKey, "--peer-pub", clientPub, "--owner-pub", ownerPub, "--tier", "2", "--udp-listen", "127.0.0.1:0"},
+		},
+		{
+			name: "tier3-invalid",
+			args: []string{"node", "--identity", peerKey, "--peer-pub", clientPub, "--owner-pub", ownerPub, "--tier", "3", "--udp-listen", "127.0.0.1:0"},
+		},
+		{
+			name: "tier2-nonloopback-tcp",
+			args: []string{"node", "--identity", peerKey, "--peer-pub", clientPub, "--owner-pub", ownerPub, "--tier", "2", "--tcp-listen", "0.0.0.0:0"},
+		},
+	} {
+		out, err := exec.Command(bin, tc.args...).CombinedOutput()
+		if err == nil {
+			t.Fatalf("%s: expected non-zero exit, got success: %s", tc.name, out)
+		}
+	}
+
+	// End-to-end Go -> Python test invoking plugin/geminish/p2p_bridge.serve_stdio.
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapperPath := filepath.Join(tmp, "p2p_bridge_wrapper.py")
+	wrapperSrc := strings.Join([]string{
+		"import argparse, sys",
+		"sys.path.insert(0, " + `"` + filepath.ToSlash(repoRoot) + `"` + ")",
+		"from plugin.geminish import p2p_bridge",
+		"def runner(req, emit):",
+		"    emit('PY_VERIFIED:')",
+		"    emit(req['session_id'] + ':')",
+		"    emit(req['payload'])",
+		"    return {'ok': True, 'exit_code': 0, 'output': 'PY_VERIFIED:' + req['session_id'] + ':' + req['payload']}",
+		"p = argparse.ArgumentParser()",
+		"p.add_argument('--local-peer-pub', required=True)",
+		"p.add_argument('--owner-pub', action='append', required=True, dest='owner_pubs')",
+		"a = p.parse_args()",
+		"raise SystemExit(p2p_bridge.serve_stdio(a.local_peer_pub, a.owner_pubs, runner=runner))",
+		"",
+	}, "\n")
+	if err := os.WriteFile(wrapperPath, []byte(wrapperSrc), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	bridgeCmdStr := "python3 " + wrapperPath + " --local-peer-pub " + peerPubHex + " --owner-pub " + ownerPub
+	nodeCmd := exec.Command(bin, "node",
+		"--identity", peerKey,
+		"--peer-pub", clientPub,
+		"--owner-pub", ownerPub,
+		"--udp-listen", "127.0.0.1:0",
+		"--bridge-cmd", bridgeCmdStr,
+	)
+	nodeStdout, err := nodeCmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nodeStderr strings.Builder
+	nodeCmd.Stderr = &nodeStderr
+	if err := nodeCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nodeCmd.Process.Kill(); _ = nodeCmd.Wait() }()
+
+	readyLine, err := bufio.NewReader(nodeStdout).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read bridge node READY: %v (stderr: %s)", err, nodeStderr.String())
+	}
+	fields := strings.Fields(readyLine)
+	if len(fields) != 3 || fields[0] != "READY" || fields[1] != "UDP" {
+		t.Fatalf("unexpected bridge node READY line: %q", readyLine)
+	}
+	udpAddr := fields[2]
+
+	dialOut, err := exec.Command(bin, "dial",
+		"--identity", clientKey,
+		"--peer-pub", peerPub,
+		"--owner-key", ownerKey,
+		"--udp", udpAddr,
+		"--session", "go-py-e2e",
+		"--prompt", "VERIFIED_OWNER_TO_PYTHON",
+		"--timeout", "15s",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("geminised dial bridge node failed: %v\noutput=%s\nnodeStderr=%s", err, dialOut, nodeStderr.String())
+	}
+	if !strings.Contains(string(dialOut), "PY_VERIFIED:go-py-e2e:VERIFIED_OWNER_TO_PYTHON") {
+		t.Fatalf("unexpected Go->Python bridge reply: %q", string(dialOut))
+	}
+	if err := nodeCmd.Wait(); err != nil {
+		t.Fatalf("bridge node exited with error: %v (stderr: %s)", err, nodeStderr.String())
+	}
+
+	// Also verify cli.py p2p-exec is directly executable via --bridge-cmd auto-flag wiring.
+	cliPy := filepath.Join(repoRoot, "plugin", "geminish", "cli.py")
+	cliCheck := exec.Command("python3", cliPy, "p2p-exec", "--local-peer-pub", peerPubHex, "--owner-pub", ownerPub)
+	cliCheck.Stdin = strings.NewReader("{}\n")
+	cliOut, err := cliCheck.CombinedOutput()
+	if err != nil {
+		t.Fatalf("cli.py p2p-exec smoke failed: %v\n%s", err, cliOut)
+	}
+	if !strings.Contains(string(cliOut), `"verification failed:`) {
+		t.Fatalf("expected fail-closed verification error from cli.py p2p-exec, got %q", string(cliOut))
+	}
+}

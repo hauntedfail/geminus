@@ -1,6 +1,7 @@
 # geminus P2P Privacy-Specialized Certification Contract (P-CERT v1 & I-SPEC v1)
 
-Status: Frozen Pre-Implementation Contract
+Status: Frozen Specification (P-CERT v1 / I-SPEC v1 — frozen prior to implementation; audited against target commits under `verification/pcert/<sha>/`)
+Specification: [docs/p2p-privacy-spec.md](p2p-privacy-spec.md)
 Governance: Independent Certifier (separate subagent / separate session, never the implementer)
 
 ## Part 1: Certification Definition (P-CERT v1)

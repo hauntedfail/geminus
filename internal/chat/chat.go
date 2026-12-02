@@ -47,6 +47,7 @@ Options:
   --clawd, --no-clawd      enable or disable Clawd mode (Claude Code look)
   --notify MODE            terminal notifications (auto, ghostty, orca, osc9, osc99, bell, all, off)
   --no-notify              disable terminal notifications
+  --p2p                    run fail-closed P2P Privacy chat (zero Honcho, zero OTA)
 
 Everything else is chosen inside geminus (type /help there). geminus keeps
 no files: personas, conversations and your defaults live in Honcho.
@@ -223,6 +224,9 @@ type App struct {
 
 // Run is the geminus command. It returns the process exit code.
 func Run(ctx context.Context, args []string, in io.Reader, out, errw io.Writer) int {
+	if hasP2PFlag(args) {
+		return runP2PChat(ctx, args, in, out, errw)
+	}
 	interrupt := make(chan os.Signal, 1)
 	// SIGTERM too: the terminal has to be put back before leaving.
 	signal.Notify(interrupt, os.Interrupt, syscall.SIGTERM)

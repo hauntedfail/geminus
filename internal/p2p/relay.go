@@ -8,11 +8,10 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -21,8 +20,11 @@ const (
 	relayOpPub    byte = 0x02 // [0x02][32B opaque slot][opaque payload]
 	relayOpHopFwd byte = 0x03 // [0x03][2B targetURL len][targetURL] -> blind WS splice to hop 2
 
-	RelaySlotSize   = 32
-	maxSlotQueueLen = 64
+	RelaySlotSize               = 32
+	maxSlotQueueLen             = 64
+	defaultMaxRelaySlots        = 4096
+	defaultMaxRelayPendingBytes = 16 << 20 // 16 MiB relay-wide cap
+	defaultIdleSlotTTL          = 2 * time.Minute
 )
 
 var (
@@ -33,24 +35,42 @@ var (
 // adversarial tests to inspect every byte and remote address observed by a relay.
 type RelayObserver func(remoteAddr string, opcode byte, slot [RelaySlotSize]byte, payload []byte)
 
+// slotChannel holds per-slot queue and subscriber state. All fields are guarded
+// by BlindRelayServer.mu so slot lookup, queueing, subscriber attachment, and
+// idle cleanup share one lock without detached-slot races (#13) and all network
+// writes execute outside the lock via one ordered writer goroutine (#17).
 type slotChannel struct {
-	mu      sync.Mutex
-	sub     *wsConn
-	pending [][]byte
+	sub           *wsConn
+	pending       [][]byte
+	pendingBytes  int
+	lastActivity  time.Time
+	writerRunning bool
 }
 
 // BlindRelayServer is a SimpleX-inspired zero-ID stateless blind relay.
 // It stores zero accounts, zero peer names, zero static NodeIDs, zero group keys,
 // zero decryption keys, and zero persistent disk logs.
 type BlindRelayServer struct {
-	mu               sync.Mutex
-	slots            map[[RelaySlotSize]byte]*slotChannel
+	mu                sync.Mutex
+	slots             map[[RelaySlotSize]byte]*slotChannel
+	totalPendingBytes int
+
 	AllowHopForward  bool
 	AllowLoopbackHop bool     // Must remain false in production; opt-in for loopback labs only (F3).
 	AllowedHopHosts  []string // Optional explicit allowlist of hop-2 host[:port] targets.
 	HopTLSConfig     *tls.Config
 	Observer         RelayObserver
 	Path             string // neutral path, default "/v1/events"
+
+	// Relay-wide DoS bounds (#16); zero values fall back to safe defaults.
+	MaxSlots             int
+	MaxTotalPendingBytes int
+	MaxSlotPendingFrames int
+	IdleSlotTTL          time.Duration
+
+	// Optional test hooks for deterministic DNS rebinding and TTL expiry tests.
+	lookupIP func(ctx context.Context, host string) ([]net.IP, error)
+	nowFn    func() time.Time
 }
 
 // NewBlindRelayServer creates a stateless zero-ID blind relay HTTP handler.
@@ -62,6 +82,76 @@ func NewBlindRelayServer(path string) *BlindRelayServer {
 		slots: make(map[[RelaySlotSize]byte]*slotChannel),
 		Path:  path,
 	}
+}
+
+func (s *BlindRelayServer) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
+}
+
+func (s *BlindRelayServer) maxSlots() int {
+	if s.MaxSlots > 0 {
+		return s.MaxSlots
+	}
+	return defaultMaxRelaySlots
+}
+
+func (s *BlindRelayServer) maxTotalPendingBytes() int {
+	if s.MaxTotalPendingBytes > 0 {
+		return s.MaxTotalPendingBytes
+	}
+	return defaultMaxRelayPendingBytes
+}
+
+func (s *BlindRelayServer) maxSlotPendingFrames() int {
+	if s.MaxSlotPendingFrames > 0 {
+		return s.MaxSlotPendingFrames
+	}
+	return maxSlotQueueLen
+}
+
+func (s *BlindRelayServer) idleSlotTTL() time.Duration {
+	if s.IdleSlotTTL > 0 {
+		return s.IdleSlotTTL
+	}
+	return defaultIdleSlotTTL
+}
+
+// Stats returns the current number of active slots and total pending bytes.
+func (s *BlindRelayServer) Stats() (slots int, pendingBytes int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.slots), s.totalPendingBytes
+}
+
+// SweepExpired removes unsubscribed slots that have been idle longer than IdleSlotTTL.
+func (s *BlindRelayServer) SweepExpired() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.evictExpiredLocked(s.now())
+}
+
+func (s *BlindRelayServer) evictExpiredLocked(now time.Time) int {
+	ttl := s.idleSlotTTL()
+	if ttl <= 0 {
+		return 0
+	}
+	evicted := 0
+	for k, sc := range s.slots {
+		if sc.sub == nil && !sc.writerRunning && now.Sub(sc.lastActivity) >= ttl {
+			s.totalPendingBytes -= sc.pendingBytes
+			if s.totalPendingBytes < 0 {
+				s.totalPendingBytes = 0
+			}
+			sc.pending = nil
+			sc.pendingBytes = 0
+			delete(s.slots, k)
+			evicted++
+		}
+	}
+	return evicted
 }
 
 // ServeHTTP handles TLS 1.3/WSS relay connections and returns a plain 404 Not Found
@@ -108,7 +198,7 @@ func (s *BlindRelayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				var zero [RelaySlotSize]byte
 				s.Observer(remoteAddr, op, zero, []byte(nextURL))
 			}
-			s.handleHopForward(ws, nextURL)
+			s.handleHopForward(r.Context(), ws, nextURL)
 			return
 
 		case relayOpSub:
@@ -120,7 +210,9 @@ func (s *BlindRelayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if s.Observer != nil {
 				s.Observer(remoteAddr, op, slot, nil)
 			}
-			s.subscribe(slot, ws)
+			if !s.subscribe(slot, ws) {
+				return
+			}
 			subscribedSlots = append(subscribedSlots, slot)
 
 		case relayOpPub:
@@ -141,199 +233,133 @@ func (s *BlindRelayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
-
-func isBlockedSSRFIP(ip net.IP) bool {
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return true
-	}
-	addr = addr.Unmap()
-	return addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() ||
-		cgnatPrefix.Contains(addr)
-}
-
-// ValidateHopTarget enforces SSRF protection for 2-hop relay splicing (F3):
-// rejects plaintext ws:// and loopback/private/link-local/CGNAT/ULA targets
-// unless AllowLoopbackHop is explicitly enabled for local test labs, and
-// enforces AllowedHopHosts when configured.
-func (s *BlindRelayServer) ValidateHopTarget(nextURL string) error {
-	u, err := url.Parse(strings.TrimSpace(nextURL))
-	if err != nil || u.Host == "" || u.User != nil {
-		return ErrBearerFailed
-	}
-	host := u.Hostname()
-	if host == "" {
-		return ErrBearerFailed
-	}
-	if len(s.AllowedHopHosts) > 0 {
-		matched := false
-		for _, allowed := range s.AllowedHopHosts {
-			a := strings.TrimSpace(allowed)
-			if strings.EqualFold(a, u.Host) || strings.EqualFold(a, host) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return ErrBearerFailed
-		}
-	}
-	isLoopbackName := strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
-	switch u.Scheme {
-	case "wss", "https":
-		// Allowed; validate resolved IPs below.
-	case "ws", "http":
-		if !s.AllowLoopbackHop || !isLoopbackName {
-			return ErrBearerFailed
-		}
-	default:
-		return ErrBearerFailed
-	}
-
-	if ip := net.ParseIP(host); ip != nil {
-		if isBlockedSSRFIP(ip) {
-			if s.AllowLoopbackHop && ip.IsLoopback() {
-				return nil
-			}
-			return ErrBearerFailed
-		}
-		return nil
-	}
-	if isLoopbackName {
-		if s.AllowLoopbackHop {
-			return nil
-		}
-		return ErrBearerFailed
-	}
-	ips, err := net.LookupIP(host)
-	if err != nil || len(ips) == 0 {
-		return ErrBearerFailed
-	}
-	for _, ip := range ips {
-		if isBlockedSSRFIP(ip) {
-			return ErrBearerFailed
-		}
-	}
-	return nil
-}
-
-func (s *BlindRelayServer) handleHopForward(clientWS *wsConn, nextURL string) {
-	if err := s.ValidateHopTarget(nextURL); err != nil {
-		return
-	}
-	hop2, err := dialWS(nextURL, s.HopTLSConfig)
-	if err != nil {
-		return
-	}
-	defer func() { _ = hop2.Close() }()
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for {
-			b, err := clientWS.ReadBinary()
-			if err != nil {
-				_ = hop2.Close()
-				return
-			}
-			if err := hop2.WriteBinary(b); err != nil {
-				_ = clientWS.Close()
-				return
-			}
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		for {
-			b, err := hop2.ReadBinary()
-			if err != nil {
-				_ = clientWS.Close()
-				return
-			}
-			if err := clientWS.WriteBinary(b); err != nil {
-				_ = hop2.Close()
-				return
-			}
-		}
-	}()
-	wg.Wait()
-}
-
-func (s *BlindRelayServer) getSlot(slot [RelaySlotSize]byte) *slotChannel {
+func (s *BlindRelayServer) subscribe(slot [RelaySlotSize]byte, ws *wsConn) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	now := s.now()
+	s.evictExpiredLocked(now)
+
 	sc := s.slots[slot]
 	if sc == nil {
-		sc = &slotChannel{}
+		if len(s.slots) >= s.maxSlots() {
+			return false
+		}
+		sc = &slotChannel{lastActivity: now}
 		s.slots[slot] = sc
 	}
-	return sc
-}
-
-func (s *BlindRelayServer) subscribe(slot [RelaySlotSize]byte, ws *wsConn) {
-	sc := s.getSlot(slot)
-	sc.mu.Lock()
 	sc.sub = ws
-	pending := sc.pending
-	sc.pending = nil
-	sc.mu.Unlock()
-
-	for _, p := range pending {
-		if err := ws.WriteBinary(p); err != nil {
-			return
-		}
+	sc.lastActivity = now
+	if len(sc.pending) > 0 && !sc.writerRunning {
+		sc.writerRunning = true
+		go s.runSlotWriter(slot, sc)
 	}
+	return true
 }
 
 func (s *BlindRelayServer) unsubscribe(slot [RelaySlotSize]byte, ws *wsConn) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	sc := s.slots[slot]
-	s.mu.Unlock()
 	if sc == nil {
 		return
 	}
-	sc.mu.Lock()
 	if sc.sub == ws {
 		sc.sub = nil
+		sc.lastActivity = s.now()
 	}
-	empty := sc.sub == nil && len(sc.pending) == 0
-	sc.mu.Unlock()
-
-	if empty {
-		s.mu.Lock()
-		if cur := s.slots[slot]; cur == sc {
-			cur.mu.Lock()
-			if cur.sub == nil && len(cur.pending) == 0 {
-				delete(s.slots, slot)
-			}
-			cur.mu.Unlock()
-		}
-		s.mu.Unlock()
+	if sc.sub == nil && len(sc.pending) == 0 && !sc.writerRunning {
+		delete(s.slots, slot)
 	}
 }
 
-func (s *BlindRelayServer) publish(slot [RelaySlotSize]byte, payload []byte) {
-	sc := s.getSlot(slot)
-	sc.mu.Lock()
-	sub := sc.sub
-	if sub == nil {
-		if len(sc.pending) < maxSlotQueueLen {
-			sc.pending = append(sc.pending, payload)
-		}
-		sc.mu.Unlock()
-		return
-	}
-	sc.mu.Unlock()
+func (s *BlindRelayServer) publish(slot [RelaySlotSize]byte, payload []byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	if err := sub.WriteBinary(payload); err != nil {
-		s.unsubscribe(slot, sub)
+	now := s.now()
+	s.evictExpiredLocked(now)
+
+	sc := s.slots[slot]
+	created := false
+	if sc == nil {
+		if len(s.slots) >= s.maxSlots() {
+			return false
+		}
+		sc = &slotChannel{lastActivity: now}
+		s.slots[slot] = sc
+		created = true
+	}
+
+	if len(sc.pending) >= s.maxSlotPendingFrames() ||
+		s.totalPendingBytes+len(payload) > s.maxTotalPendingBytes() {
+		if created && sc.sub == nil && len(sc.pending) == 0 && !sc.writerRunning {
+			delete(s.slots, slot)
+		}
+		return false
+	}
+
+	sc.pending = append(sc.pending, payload)
+	sc.pendingBytes += len(payload)
+	s.totalPendingBytes += len(payload)
+	sc.lastActivity = now
+
+	if sc.sub != nil && !sc.writerRunning {
+		sc.writerRunning = true
+		go s.runSlotWriter(slot, sc)
+	}
+	return true
+}
+
+// runSlotWriter drains queued pending frames and live frames strictly in FIFO
+// order for a single slot, performing all WebSocket writes outside s.mu (#17).
+func (s *BlindRelayServer) runSlotWriter(slot [RelaySlotSize]byte, sc *slotChannel) {
+	for {
+		s.mu.Lock()
+		if sc.sub == nil || len(sc.pending) == 0 {
+			sc.writerRunning = false
+			if sc.sub == nil && len(sc.pending) == 0 && s.slots[slot] == sc {
+				delete(s.slots, slot)
+			}
+			s.mu.Unlock()
+			return
+		}
+		sub := sc.sub
+		frame := sc.pending[0]
+		sc.pending[0] = nil
+		sc.pending = sc.pending[1:]
+		if len(sc.pending) == 0 {
+			sc.pending = nil
+		}
+		sc.pendingBytes -= len(frame)
+		s.totalPendingBytes -= len(frame)
+		if sc.pendingBytes < 0 {
+			sc.pendingBytes = 0
+		}
+		if s.totalPendingBytes < 0 {
+			s.totalPendingBytes = 0
+		}
+		sc.lastActivity = s.now()
+		s.mu.Unlock()
+
+		if err := sub.WriteBinary(frame); err != nil {
+			_ = sub.Close()
+			s.mu.Lock()
+			if sc.sub == sub {
+				sc.sub = nil
+				sc.lastActivity = s.now()
+			}
+			if sc.sub == nil {
+				sc.writerRunning = false
+				if len(sc.pending) == 0 && s.slots[slot] == sc {
+					delete(s.slots, slot)
+				}
+				s.mu.Unlock()
+				return
+			}
+			s.mu.Unlock()
+		}
 	}
 }
 
@@ -349,14 +375,19 @@ type RelayFrameConn struct {
 // DialRelay1Hop connects to one zero-ID blind WSS relay using separate opaque
 // unidirectional send/recv slots (SimpleX SMP model).
 func DialRelay1Hop(relayURL string, tlsCfg *tls.Config, sendSlot, recvSlot [RelaySlotSize]byte) (*RelayFrameConn, error) {
-	ws, err := dialWS(relayURL, tlsCfg)
+	return DialRelay1HopContext(context.Background(), relayURL, tlsCfg, sendSlot, recvSlot)
+}
+
+// DialRelay1HopContext connects to one zero-ID blind WSS relay honoring ctx.
+func DialRelay1HopContext(ctx context.Context, relayURL string, tlsCfg *tls.Config, sendSlot, recvSlot [RelaySlotSize]byte) (*RelayFrameConn, error) {
+	ws, err := dialWSContext(ctx, relayURL, tlsCfg, nil)
 	if err != nil {
 		return nil, err
 	}
 	sub := make([]byte, 1+RelaySlotSize)
 	sub[0] = relayOpSub
 	copy(sub[1:], recvSlot[:])
-	if err := ws.WriteBinary(sub); err != nil {
+	if err := ws.WriteBinaryContext(ctx, sub); err != nil {
 		_ = ws.Close()
 		return nil, err
 	}
@@ -372,7 +403,12 @@ func DialRelay1Hop(relayURL string, tlsCfg *tls.Config, sendSlot, recvSlot [Rela
 // splice binary WebSocket frames to hop2URL (Operator B), where the opaque
 // slot subscription/publishing lives. Neither relay ever observes both peer IPs.
 func DialRelay2Hop(hop1URL, hop2URL string, tlsCfg *tls.Config, sendSlot, recvSlot [RelaySlotSize]byte) (*RelayFrameConn, error) {
-	ws, err := dialWS(hop1URL, tlsCfg)
+	return DialRelay2HopContext(context.Background(), hop1URL, hop2URL, tlsCfg, sendSlot, recvSlot)
+}
+
+// DialRelay2HopContext connects via 2-hop blind relay splicing honoring ctx.
+func DialRelay2HopContext(ctx context.Context, hop1URL, hop2URL string, tlsCfg *tls.Config, sendSlot, recvSlot [RelaySlotSize]byte) (*RelayFrameConn, error) {
+	ws, err := dialWSContext(ctx, hop1URL, tlsCfg, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -385,7 +421,7 @@ func DialRelay2Hop(hop1URL, hop2URL string, tlsCfg *tls.Config, sendSlot, recvSl
 	fwd[0] = relayOpHopFwd
 	binary.BigEndian.PutUint16(fwd[1:3], uint16(len(hopBytes)))
 	copy(fwd[3:], hopBytes)
-	if err := ws.WriteBinary(fwd); err != nil {
+	if err := ws.WriteBinaryContext(ctx, fwd); err != nil {
 		_ = ws.Close()
 		return nil, err
 	}
@@ -393,7 +429,7 @@ func DialRelay2Hop(hop1URL, hop2URL string, tlsCfg *tls.Config, sendSlot, recvSl
 	sub := make([]byte, 1+RelaySlotSize)
 	sub[0] = relayOpSub
 	copy(sub[1:], recvSlot[:])
-	if err := ws.WriteBinary(sub); err != nil {
+	if err := ws.WriteBinaryContext(ctx, sub); err != nil {
 		_ = ws.Close()
 		return nil, err
 	}
@@ -416,44 +452,56 @@ func (r *RelayFrameConn) SendFrame(ctx context.Context, frame []byte) error {
 	if len(frame) == 0 || len(frame) > MaxWireFrameBytes {
 		return ErrOversizedFrame
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	pub := make([]byte, 1+RelaySlotSize+len(frame))
 	pub[0] = relayOpPub
 	copy(pub[1:1+RelaySlotSize], r.sendSlot[:])
 	copy(pub[1+RelaySlotSize:], frame)
-	return r.ws.WriteBinary(pub)
+	if err := r.ws.WriteBinaryContext(ctx, pub); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			_ = r.Close()
+			return ctxErr
+		}
+		if r.closed.Load() {
+			return ErrClosed
+		}
+		_ = r.Close()
+		return err
+	}
+	return nil
 }
 
 func (r *RelayFrameConn) RecvFrame(ctx context.Context) ([]byte, error) {
 	if r.closed.Load() {
 		return nil, ErrClosed
 	}
-	type res struct {
-		b   []byte
-		err error
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	ch := make(chan res, 1)
-	go func() {
-		b, err := r.ws.ReadBinary()
-		ch <- res{b: b, err: err}
-	}()
-	select {
-	case <-ctx.Done():
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() {
 		_ = r.Close()
-		return nil, ctx.Err()
-	case out := <-ch:
-		if out.err != nil {
-			if errors.Is(out.err, io.EOF) || errors.Is(out.err, net.ErrClosed) {
-				return nil, ErrClosed
-			}
-			return nil, out.err
+	})
+	defer stop()
+
+	b, err := r.ws.ReadBinary()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
 		}
-		return out.b, nil
+		if r.closed.Load() || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+			return nil, ErrClosed
+		}
+		return nil, err
 	}
+	return b, nil
 }
 
 func (r *RelayFrameConn) Close() error {

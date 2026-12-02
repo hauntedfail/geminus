@@ -3,19 +3,13 @@ package p2p
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/hkdf"
 	"crypto/rand"
-	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
-	"net/http"
-	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -52,149 +46,26 @@ func RunCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func runCLIKeygen(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
-	outPath := fs.String("out", "", "path to write 0600 private peer identity JSON")
-	pubPath := fs.String("pub", "", "optional path to write public PeerPublic JSON")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if *outPath == "" {
-		return errors.New("--out is required")
-	}
-	id, err := p2pcrypto.GenerateIdentity()
-	if err != nil {
-		return err
-	}
-	if err := p2pcrypto.SaveIdentity(*outPath, id); err != nil {
-		return err
-	}
-	pubJSON, err := json.MarshalIndent(id.Public(), "", "  ")
-	if err != nil {
-		return err
-	}
-	if *pubPath != "" {
-		if err := os.WriteFile(*pubPath, pubJSON, 0o644); err != nil {
+func serveEndpointTurns(
+	ctx context.Context,
+	ep *Endpoint,
+	ownerPubs []ed25519.PublicKey,
+	emitCover bool,
+	serveLoop bool,
+	handler TurnHandler,
+) error {
+	for {
+		err := ep.ServeOneTurn(ctx, ownerPubs, p2pcrypto.DefaultCoalesceWindow, emitCover, handler)
+		if !serveLoop {
 			return err
 		}
-	}
-	fmt.Fprintf(stdout, "%s\n", hex.EncodeToString(id.SignPub))
-	return nil
-}
-
-func runCLIOwnerKeygen(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("owner-keygen", flag.ContinueOnError)
-	outPath := fs.String("out", "", "path to write 0600 owner Ed25519 seed (hex)")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if *outPath == "" {
-		return errors.New("--out is required")
-	}
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return err
-	}
-	seedHex := []byte(hex.EncodeToString(priv.Seed()) + "\n")
-	defer p2pcrypto.Zeroize(seedHex)
-	if err := os.WriteFile(*outPath, seedHex, 0o600); err != nil {
-		return err
-	}
-	if err := os.Chmod(*outPath, 0o600); err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "%s\n", hex.EncodeToString(pub))
-	return nil
-}
-
-func runCLIRelay(ctx context.Context, args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("relay", flag.ContinueOnError)
-	listen := fs.String("listen", "127.0.0.1:8443", "listen host:port")
-	path := fs.String("path", "/v1/events", "neutral WebSocket path")
-	certFile := fs.String("tls-cert", "", "TLS certificate path (PEM)")
-	keyFile := fs.String("tls-key", "", "TLS private key path (PEM)")
-	allowHop := fs.Bool("allow-hop-forward", false, "allow 2-hop blind relay splicing")
-	allowLoopbackHop := fs.Bool("allow-loopback-hop", false, "allow loopback/ws hop-2 targets (local testing only)")
-	hopAllowlist := fs.String("hop-allowlist", "", "optional comma-separated list of allowed hop-2 host[:port] targets")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-
-	relaySrv := NewBlindRelayServer(*path)
-	relaySrv.AllowHopForward = *allowHop
-	relaySrv.AllowLoopbackHop = *allowLoopbackHop
-	if strings.TrimSpace(*hopAllowlist) != "" {
-		for _, item := range strings.Split(*hopAllowlist, ",") {
-			if s := strings.TrimSpace(item); s != "" {
-				relaySrv.AllowedHopHosts = append(relaySrv.AllowedHopHosts, s)
-			}
-		}
-	}
-
-	ln, err := net.Listen("tcp", *listen)
-	if err != nil {
-		return err
-	}
-	httpSrv := &http.Server{
-		Handler:           relaySrv,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	if *certFile != "" || *keyFile != "" {
-		cert, err := tls.LoadX509KeyPair(*certFile, *keyFile)
 		if err != nil {
-			_ = ln.Close()
+			if ctx.Err() != nil {
+				return nil
+			}
 			return err
 		}
-		httpSrv.TLSConfig = &tls.Config{
-			MinVersion:   tls.VersionTLS13,
-			Certificates: []tls.Certificate{cert},
-		}
-		ln = tls.NewListener(ln, httpSrv.TLSConfig)
-	} else {
-		host, _, _ := net.SplitHostPort(ln.Addr().String())
-		if host != "127.0.0.1" && host != "::1" && host != "localhost" {
-			_ = ln.Close()
-			return errors.New("non-loopback relay requires --tls-cert and --tls-key")
-		}
 	}
-
-	fmt.Fprintf(stdout, "READY %s\n", ln.Addr().String())
-	go func() {
-		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
-	}()
-	err = httpSrv.Serve(ln)
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
-	}
-	return err
-}
-
-func loadCLIPeerPub(path string) (p2pcrypto.PeerPublic, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return p2pcrypto.PeerPublic{}, err
-	}
-	var pub p2pcrypto.PeerPublic
-	if err := json.Unmarshal(raw, &pub); err != nil {
-		return p2pcrypto.PeerPublic{}, err
-	}
-	if _, _, err := pub.Validate(); err != nil {
-		return p2pcrypto.PeerPublic{}, err
-	}
-	return pub, nil
-}
-
-func parseCLISlotHex(s string) ([RelaySlotSize]byte, error) {
-	var out [RelaySlotSize]byte
-	b, err := hex.DecodeString(strings.TrimSpace(s))
-	if err != nil || len(b) != RelaySlotSize {
-		return out, ErrInvalidSlot
-	}
-	copy(out[:], b)
-	return out, nil
 }
 
 func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
@@ -209,9 +80,19 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 	slotOutHex := fs.String("slot-out", "", "32-byte hex send slot for relay mode")
 	tierNum := fs.Int("tier", 1, "P-CERT privacy tier (1 or 2)")
 	storeDir := fs.String("store-dir", "", "optional encrypted local store dir")
-	echoCmd := fs.String("exec", "", "optional command to run per prompt (default: synthetic stream)")
+	echoCmd := fs.String("exec", "", "optional shell command to run per prompt (default: synthetic stream)")
+	bridgeCmd := fs.String("bridge-cmd", "", "optional JSON-lines stdio bridge worker command (e.g. geminish p2p-exec)")
 	emitCover := fs.Bool("cover", false, "emit constant-cadence cover ticks during turns")
+	serveLoop := fs.Bool("serve", false, "keep accepting sequential turns/connections until stopped")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *echoCmd != "" && *bridgeCmd != "" {
+		return errors.New("--exec and --bridge-cmd are mutually exclusive")
+	}
+	tier, err := validateNodeTierAndBearer(*tierNum, *udpListen, *tcpListen, *relayURL)
+	if err != nil {
 		return err
 	}
 
@@ -219,7 +100,7 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	clientPub, err := loadCLIPeerPub(*peerPubPath)
+	clientPub, err := LoadPeerPublic(*peerPubPath)
 	if err != nil {
 		return err
 	}
@@ -230,21 +111,47 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 
 	var store *p2pwire.LocalStore
 	if *storeDir != "" {
-		// F4: Domain-separated HKDF-SHA256 symmetric key (never reuse raw Ed25519 seed directly).
-		storeKey, err := hkdf.Key(sha256.New, localID.SignPriv.Seed(), nil, "p2p-local-store-v1", 32)
-		if err != nil {
-			return err
-		}
-		defer p2pcrypto.Zeroize(storeKey)
-		store, err = p2pwire.OpenLocalStore(*storeDir, storeKey)
+		store, err = OpenDerivedLocalStore(*storeDir, localID)
 		if err != nil {
 			return err
 		}
 	}
 
-	tier := p2pwire.ModeP2PPrivacyTier1
-	if *tierNum == 2 {
-		tier = p2pwire.ModeP2PPrivacyTier2
+	var worker *bridgeWorker
+	if *bridgeCmd != "" {
+		worker, err = newBridgeWorker(*bridgeCmd, hex.EncodeToString(localID.SignPub), hex.EncodeToString(ownerPubBytes))
+		if err != nil {
+			return err
+		}
+		defer func() { _ = worker.Close() }()
+	}
+
+	handler := func(tctx context.Context, p p2pwire.PromptEnvelope, emit func(string)) (string, error) {
+		if worker != nil {
+			return worker.Execute(tctx, p, emit)
+		}
+		if *echoCmd != "" {
+			cmd := exec.CommandContext(tctx, "/bin/sh", "-c", *echoCmd)
+			cmd.Stdin = strings.NewReader(p.Payload)
+			out, err := cmd.CombinedOutput()
+			emit(string(out))
+			return string(out), err
+		}
+		chunks := []string{"ACK:", p.SessionID, ":", p.Payload}
+		var full strings.Builder
+		for _, ch := range chunks {
+			emit(ch)
+			full.WriteString(ch)
+			time.Sleep(15 * time.Millisecond)
+		}
+		return full.String(), nil
+	}
+
+	ownerPubs := []ed25519.PublicKey{ownerPubBytes}
+	allowedPeers := []p2pcrypto.PeerPublic{clientPub}
+
+	if *tcpListen != "" {
+		return runCLITCPNode(ctx, *tcpListen, localID, allowedPeers, tier, store, ownerPubs, *emitCover, *serveLoop, handler, stdout)
 	}
 
 	var bearer FrameConn
@@ -260,60 +167,88 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 		defer func() { _ = udpEP.Close() }()
 		fmt.Fprintf(stdout, "READY UDP %s\n", udpEP.LocalAddr().String())
 		bearer = udpEP
-	} else if *tcpListen != "" {
-		ln, err := net.Listen("tcp", *tcpListen)
+	} else {
+		slotIn, err := ParseSlotHex(*slotInHex)
 		if err != nil {
 			return err
 		}
-		defer func() { _ = ln.Close() }()
-		fmt.Fprintf(stdout, "READY TCP %s\n", ln.Addr().String())
-		rawConn, err := ln.Accept()
+		slotOut, err := ParseSlotHex(*slotOutHex)
 		if err != nil {
 			return err
 		}
-		defer func() { _ = rawConn.Close() }()
-		bearer = WrapStreamFrameConn(rawConn)
-	} else if *relayURL != "" {
-		slotIn, err := parseCLISlotHex(*slotInHex)
-		if err != nil {
-			return err
-		}
-		slotOut, err := parseCLISlotHex(*slotOutHex)
-		if err != nil {
-			return err
-		}
-		rc, err := DialRelay1Hop(*relayURL, nil, slotOut, slotIn)
+		rc, err := DialRelay1HopContext(ctx, *relayURL, nil, slotOut, slotIn)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = rc.Close() }()
 		fmt.Fprintf(stdout, "READY RELAY\n")
 		bearer = rc
-	} else {
-		return errors.New("specify --udp-listen, --tcp-listen, or --relay")
 	}
 
-	ep, err := AcceptSession(ctx, bearer, localID, []p2pcrypto.PeerPublic{clientPub}, tier, store)
+	ep, err := AcceptSession(ctx, bearer, localID, allowedPeers, tier, store)
 	if err != nil {
 		return err
 	}
-	return ep.ServeOneTurn(ctx, []ed25519.PublicKey{ownerPubBytes}, p2pcrypto.DefaultCoalesceWindow, *emitCover, func(ctx context.Context, p p2pwire.PromptEnvelope, emit func(string)) (string, error) {
-		if *echoCmd != "" {
-			cmd := exec.CommandContext(ctx, "/bin/sh", "-c", *echoCmd)
-			cmd.Stdin = strings.NewReader(p.Payload)
-			out, err := cmd.CombinedOutput()
-			emit(string(out))
-			return string(out), err
+	return serveEndpointTurns(ctx, ep, ownerPubs, *emitCover, *serveLoop, handler)
+}
+
+func runCLITCPNode(
+	ctx context.Context,
+	tcpListen string,
+	localID *p2pcrypto.PeerIdentity,
+	allowedPeers []p2pcrypto.PeerPublic,
+	tier p2pwire.TransportMode,
+	store *p2pwire.LocalStore,
+	ownerPubs []ed25519.PublicKey,
+	emitCover bool,
+	serveLoop bool,
+	handler TurnHandler,
+	stdout io.Writer,
+) error {
+	ln, err := net.Listen("tcp", tcpListen)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ln.Close() }()
+	fmt.Fprintf(stdout, "READY TCP %s\n", ln.Addr().String())
+
+	if !serveLoop {
+		stopAccept := context.AfterFunc(ctx, func() { _ = ln.Close() })
+		rawConn, err := ln.Accept()
+		stopAccept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
 		}
-		chunks := []string{"ACK:", p.SessionID, ":", p.Payload}
-		var full strings.Builder
-		for _, ch := range chunks {
-			emit(ch)
-			full.WriteString(ch)
-			time.Sleep(15 * time.Millisecond)
+		defer func() { _ = rawConn.Close() }()
+		ep, err := AcceptSession(ctx, WrapStreamFrameConn(rawConn), localID, allowedPeers, tier, store)
+		if err != nil {
+			return err
 		}
-		return full.String(), nil
-	})
+		return serveEndpointTurns(ctx, ep, ownerPubs, emitCover, false, handler)
+	}
+
+	stopAccept := context.AfterFunc(ctx, func() { _ = ln.Close() })
+	defer stopAccept()
+	for {
+		rawConn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		ep, err := AcceptSession(ctx, WrapStreamFrameConn(rawConn), localID, allowedPeers, tier, store)
+		if err == nil {
+			_ = serveEndpointTurns(ctx, ep, ownerPubs, emitCover, true, handler)
+		}
+		_ = rawConn.Close()
+		if ctx.Err() != nil {
+			return nil
+		}
+	}
 }
 
 func runCLIDial(ctx context.Context, args []string, stdout io.Writer) error {
@@ -331,36 +266,29 @@ func runCLIDial(ctx context.Context, args []string, stdout io.Writer) error {
 	onionAddr := fs.String("onion", "", "Tier 2 Tor v3 .onion:port target")
 	sessionID := fs.String("session", "p2p-sess-1", "session id")
 	promptText := fs.String("prompt", "", "owner prompt text")
+	timeout := fs.Duration("timeout", 60*time.Second, "deadline bounding handshake and turn completion")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *timeout <= 0 {
+		return errors.New("--timeout must be positive")
 	}
 
 	localID, err := p2pcrypto.LoadIdentity(*idPath)
 	if err != nil {
 		return err
 	}
-	peerPub, err := loadCLIPeerPub(*peerPubPath)
+	peerPub, err := LoadPeerPublic(*peerPubPath)
 	if err != nil {
 		return err
 	}
-	info, err := os.Stat(*ownerKeyPath)
+	ownerPriv, err := LoadOwnerPrivateKey(*ownerKeyPath)
 	if err != nil {
 		return err
 	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return p2pcrypto.ErrInsecureFileMode
-	}
-	seedRaw, err := os.ReadFile(*ownerKeyPath)
-	if err != nil {
-		return err
-	}
-	defer p2pcrypto.Zeroize(seedRaw)
-	seedBytes, err := hex.DecodeString(strings.TrimSpace(string(seedRaw)))
-	if err != nil || len(seedBytes) != ed25519.SeedSize {
-		return errors.New("invalid owner Ed25519 seed")
-	}
-	ownerPriv := ed25519.NewKeyFromSeed(seedBytes)
-	p2pcrypto.Zeroize(seedBytes)
+
+	dialCtx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
 
 	tier := p2pwire.ModeP2PPrivacyTier1
 	var bearer FrameConn
@@ -370,37 +298,45 @@ func runCLIDial(ctx context.Context, args []string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		udpEP, err := NewUDPPeerEndpoint("127.0.0.1:0", *udpAddr, "peer", intro)
+		bindAddr := ":0"
+		if host, _, splitErr := net.SplitHostPort(*udpAddr); splitErr == nil && IsLoopbackHost(host) {
+			if host == "::1" {
+				bindAddr = "[::1]:0"
+			} else {
+				bindAddr = "127.0.0.1:0"
+			}
+		}
+		udpEP, err := NewUDPPeerEndpoint(bindAddr, *udpAddr, "peer", intro)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = udpEP.Close() }()
 		bearer = udpEP
 	case *hop1URL != "" && *hop2URL != "":
-		slotIn, err := parseCLISlotHex(*slotInHex)
+		slotIn, err := ParseSlotHex(*slotInHex)
 		if err != nil {
 			return err
 		}
-		slotOut, err := parseCLISlotHex(*slotOutHex)
+		slotOut, err := ParseSlotHex(*slotOutHex)
 		if err != nil {
 			return err
 		}
-		rc, err := DialRelay2Hop(*hop1URL, *hop2URL, nil, slotOut, slotIn)
+		rc, err := DialRelay2HopContext(dialCtx, *hop1URL, *hop2URL, nil, slotOut, slotIn)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = rc.Close() }()
 		bearer = rc
 	case *relayURL != "":
-		slotIn, err := parseCLISlotHex(*slotInHex)
+		slotIn, err := ParseSlotHex(*slotInHex)
 		if err != nil {
 			return err
 		}
-		slotOut, err := parseCLISlotHex(*slotOutHex)
+		slotOut, err := ParseSlotHex(*slotOutHex)
 		if err != nil {
 			return err
 		}
-		rc, err := DialRelay1Hop(*relayURL, nil, slotOut, slotIn)
+		rc, err := DialRelay1HopContext(dialCtx, *relayURL, nil, slotOut, slotIn)
 		if err != nil {
 			return err
 		}
@@ -408,7 +344,7 @@ func runCLIDial(ctx context.Context, args []string, stdout io.Writer) error {
 		bearer = rc
 	case *torProxy != "" && *onionAddr != "":
 		tier = p2pwire.ModeP2PPrivacyTier2
-		tc, err := DialSOCKS5(ctx, *torProxy, *onionAddr)
+		tc, err := DialSOCKS5(dialCtx, *torProxy, *onionAddr)
 		if err != nil {
 			return err
 		}
@@ -418,13 +354,16 @@ func runCLIDial(ctx context.Context, args []string, stdout io.Writer) error {
 		return errors.New("specify --udp, --relay, --hop1/--hop2, or --tor-socks5/--onion")
 	}
 
-	ep, err := DialSession(ctx, bearer, localID, peerPub, tier, nil)
+	ep, err := DialSession(dialCtx, bearer, localID, peerPub, tier, nil)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(dialCtx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("handshake timed out after %s: %w", *timeout, err)
+		}
 		return err
 	}
 	var nonce [16]byte
 	_, _ = rand.Read(nonce[:])
-	reply, err := ep.SendPromptAndRecv(ctx, ownerPriv, p2pwire.PromptEnvelope{
+	reply, err := ep.SendPromptAndRecv(dialCtx, ownerPriv, p2pwire.PromptEnvelope{
 		SessionID: *sessionID,
 		TurnNonce: hex.EncodeToString(nonce[:]),
 		Runtime:   "hermes",
@@ -433,6 +372,9 @@ func runCLIDial(ctx context.Context, args []string, stdout io.Writer) error {
 		Timestamp: time.Now().Unix(),
 	}, nil)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(dialCtx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("turn timed out after %s: %w", *timeout, err)
+		}
 		return err
 	}
 	fmt.Fprintln(stdout, reply)

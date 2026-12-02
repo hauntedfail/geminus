@@ -118,16 +118,19 @@ type CoalescedBatch struct {
 // micro-batched payloads on a fixed 40-80ms cadence to mitigate Weiss et al.
 // token-length and inter-token timing side channels (G2).
 type StreamCoalescer struct {
-	mu      sync.Mutex
-	buf     []byte
-	window  time.Duration
-	cover   bool
-	emitFn  func(CoalescedBatch) error
+	// Lock ordering: always acquire emitMu before mu.
+	// Push only acquires mu so callers never block during emitFn execution.
+	emitMu   sync.Mutex
+	mu       sync.Mutex
+	buf      []byte
+	window   time.Duration
+	cover    bool
+	emitFn   func(CoalescedBatch) error
 	firstErr error
-	stopCh  chan struct{}
-	doneCh  chan struct{}
-	started bool
-	stopped bool
+	stopCh   chan struct{}
+	doneCh   chan struct{}
+	started  bool
+	stopped  bool
 }
 
 // NewStreamCoalescer creates a coalescer clamped to [40ms, 80ms].
@@ -198,6 +201,9 @@ func (c *StreamCoalescer) Push(delta []byte) {
 }
 
 func (c *StreamCoalescer) flushTick() error {
+	c.emitMu.Lock()
+	defer c.emitMu.Unlock()
+
 	c.mu.Lock()
 	data := c.buf
 	c.buf = nil
@@ -219,6 +225,9 @@ func (c *StreamCoalescer) flushTick() error {
 
 // Flush immediately drains any buffered deltas (e.g. on tool call or turn completion).
 func (c *StreamCoalescer) Flush() error {
+	c.emitMu.Lock()
+	defer c.emitMu.Unlock()
+
 	c.mu.Lock()
 	data := c.buf
 	c.buf = nil

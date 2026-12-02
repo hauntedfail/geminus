@@ -322,6 +322,17 @@ def cmd_delegate(args) -> int:
         return 1
 
 
+def cmd_p2p_exec(args) -> int:
+    from . import p2p_bridge
+    return p2p_bridge.serve_stdio(
+        args.local_peer_pub,
+        args.owner_pubs,
+        default_cwd=args.cwd,
+        replay_state_path=args.replay_state,
+        timeout=args.timeout,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="geminish", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -353,6 +364,13 @@ def main(argv: list[str] | None = None) -> int:
     deleg.add_argument("--wait", type=int, default=240)
     deleg.add_argument("--ref", default=None)
     deleg.set_defaults(func=cmd_delegate)
+    p2p_exec = sub.add_parser("p2p-exec")
+    p2p_exec.add_argument("--local-peer-pub", required=True)
+    p2p_exec.add_argument("--owner-pub", action="append", required=True, dest="owner_pubs")
+    p2p_exec.add_argument("--cwd", default=None)
+    p2p_exec.add_argument("--replay-state", default=None)
+    p2p_exec.add_argument("--timeout", type=float, default=3600.0)
+    p2p_exec.set_defaults(func=cmd_p2p_exec)
     args = parser.parse_args(argv)
     try:
         return args.func(args)

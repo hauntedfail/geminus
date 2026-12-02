@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -315,12 +316,17 @@ func TestIdentitySaveLoadPermissionEnforcement(t *testing.T) {
 	if err := SaveIdentity(path, id); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
+	if err := checkIdentityFilePermissions(path); err != nil {
+		t.Fatalf("saved identity failed permission check: %v", err)
 	}
-	if info.Mode().Perm() != IdentityFileMode {
-		t.Fatalf("key file mode = %o, want %o", info.Mode().Perm(), IdentityFileMode)
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != IdentityFileMode {
+			t.Fatalf("key file mode = %o, want %o", info.Mode().Perm(), IdentityFileMode)
+		}
 	}
 	loaded, err := LoadIdentity(path)
 	if err != nil {
@@ -329,12 +335,14 @@ func TestIdentitySaveLoadPermissionEnforcement(t *testing.T) {
 	if !loaded.Public().Equal(id.Public()) {
 		t.Fatalf("reloaded identity public keys mismatch")
 	}
-	// IF-8: world/group-readable key file must be refused.
-	if err := os.Chmod(path, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := LoadIdentity(path); err != ErrInsecureFileMode {
-		t.Fatalf("expected ErrInsecureFileMode for 0644 file, got %v", err)
+	if runtime.GOOS != "windows" {
+		// IF-8: world/group-readable key file must be refused.
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadIdentity(path); err != ErrInsecureFileMode {
+			t.Fatalf("expected ErrInsecureFileMode for 0644 file, got %v", err)
+		}
 	}
 }
 

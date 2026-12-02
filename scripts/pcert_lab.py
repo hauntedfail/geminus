@@ -32,6 +32,16 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcert_tor_lab import (  # noqa: E402
+    check_tier2_cli_guardrails,
+    find_tor_binary,
+    is_valid_l2_bucket,
+    run_live_tor_v3_test,
+    sha256_file,
+    wait_ready_parsed,
+)
+
 FORBIDDEN_WIRE_TOKENS = [
     b"geminus",
     b"geminise",
@@ -46,37 +56,11 @@ FORBIDDEN_WIRE_TOKENS = [
 VALID_UDP_WIRE_SIZES = {280, 1048}  # 24B BTP outer header + {256, 1024}B bucket chunk
 
 
-def is_valid_l2_bucket(n: int) -> bool:
-    return n in (256, 1024, 4096) or (n > 4096 and n % 4096 == 0)
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def run_cmd(cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> str:
     res = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"cmd failed ({res.returncode}): {' '.join(cmd)}\nstdout={res.stdout}\nstderr={res.stderr}")
     return res.stdout.strip()
-
-
-def wait_ready(proc: subprocess.Popen[str], timeout_s: float = 5.0) -> str:
-    assert proc.stdout is not None
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
-        line = proc.stdout.readline()
-        if line:
-            return line.strip()
-        if proc.poll() is not None:
-            err = proc.stderr.read() if proc.stderr else ""
-            raise RuntimeError(f"process exited early ({proc.returncode}): {err}")
-        time.sleep(0.05)
-    raise TimeoutError("timed out waiting for READY line")
 
 
 def start_local_socks5(target_host: str, target_port: int) -> tuple[socket.socket, int, dict[str, object]]:
@@ -157,6 +141,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="I-SPEC v1 Stage 4 Live PCAP Privacy Lab")
     ap.add_argument("--repo", default=".", help="path to geminus repo root")
     ap.add_argument("--out-dir", required=True, help="directory to store raw pcap and JSON audit")
+    ap.add_argument(
+        "--live-tor",
+        choices=("auto", "require", "skip"),
+        default="auto",
+        help="run real Tor v3 Onion Service circuit capture (default: auto when tor is installed)",
+    )
     args = ap.parse_args()
 
     repo = Path(args.repo).resolve()
@@ -182,12 +172,14 @@ def main() -> int:
         run_cmd([str(bin_path), "keygen", "--out", str(client_key), "--pub", str(client_pub)], cwd=repo)
         run_cmd([str(bin_path), "keygen", "--out", str(peer_key), "--pub", str(peer_pub)], cwd=repo)
 
+        tier2_guardrails = check_tier2_cli_guardrails(bin_path, repo, peer_key, client_pub, owner_pub)
+
         hop2 = subprocess.Popen(
             [str(bin_path), "relay", "--listen", "127.0.0.1:0", "--path", "/v1/events"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(repo),
         )
         procs.append(hop2)
-        hop2_addr = wait_ready(hop2).split()[1]
+        hop2_addr = wait_ready_parsed(hop2, "hop2_relay")["addr"]
         hop2_port = int(hop2_addr.rsplit(":", 1)[1])
 
         hop1 = subprocess.Popen(
@@ -202,7 +194,7 @@ def main() -> int:
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(repo),
         )
         procs.append(hop1)
-        hop1_addr = wait_ready(hop1).split()[1]
+        hop1_addr = wait_ready_parsed(hop1, "hop1_relay")["addr"]
         hop1_port = int(hop1_addr.rsplit(":", 1)[1])
 
         store_dir = work / "store"
@@ -219,7 +211,7 @@ def main() -> int:
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(repo),
         )
         procs.append(udp_node)
-        udp_addr = wait_ready(udp_node).split()[2]
+        udp_addr = wait_ready_parsed(udp_node, "udp_node")["addr"]
         udp_port = int(udp_addr.rsplit(":", 1)[1])
 
         tier2_node = subprocess.Popen(
@@ -230,11 +222,12 @@ def main() -> int:
                 "--owner-pub", owner_pub,
                 "--tcp-listen", "127.0.0.1:0",
                 "--tier", "2",
+                "--cover",
             ],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(repo),
         )
         procs.append(tier2_node)
-        tier2_addr = wait_ready(tier2_node).split()[2]
+        tier2_addr = wait_ready_parsed(tier2_node, "tier2_node")["addr"]
         tier2_host, tier2_port_str = tier2_addr.rsplit(":", 1)
         tier2_port = int(tier2_port_str)
         _, socks_port, socks_state = start_local_socks5(tier2_host, tier2_port)
@@ -310,11 +303,12 @@ def main() -> int:
                 "--relay", f"ws://{hop2_addr}/v1/events",
                 "--slot-in", slot_c2p,
                 "--slot-out", slot_p2c,
+                "--cover",
             ],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(repo),
         )
         procs.append(relay_node)
-        wait_ready(relay_node)
+        wait_ready_parsed(relay_node, "relay_node")
 
         relay_reply = run_cmd(
             [
@@ -451,6 +445,21 @@ def main() -> int:
             if b"PCERT_LAB_SECRET_UDP_PROMPT_42" in sf.read_bytes():
                 store_plaintext_leak = True
 
+        # 6. Optional/Required Real Public Tor v3 Onion Service Circuit Capture.
+        tor_bin = find_tor_binary()
+        if args.live_tor == "skip":
+            live_tor_report: dict[str, object] = {"enabled": False, "passed": True, "skipped": True}
+        elif tor_bin is None:
+            if args.live_tor == "require":
+                raise RuntimeError("tor binary not found on PATH or /opt/homebrew/bin/tor (--live-tor require)")
+            live_tor_report = {"enabled": False, "passed": True, "skipped": True, "reason": "tor binary not installed"}
+        else:
+            live_tor_report = run_live_tor_v3_test(
+                bin_path, repo, work, out_dir,
+                client_key, client_pub, peer_key, peer_pub, owner_key, owner_pub,
+                tor_bin, FORBIDDEN_WIRE_TOKENS,
+            )
+
         passed = (
             udp_probe_reply_bytes == 0
             and udp_replies_to_probe_port == 0
@@ -476,6 +485,8 @@ def main() -> int:
             and "ACK:lab-tier2-1:PCERT_LAB_SECRET_TIER2_ONION_77" in tier2_reply
             and socks_state["atyp"] == 0x03
             and str(socks_state["domain"]).endswith(".onion")
+            and bool(tier2_guardrails["passed"])
+            and bool(live_tor_report["passed"])
         )
 
         report = {
@@ -511,6 +522,8 @@ def main() -> int:
             "two_hop_relay_turn_verified": "ACK:lab-2hop-1:PCERT_LAB_SECRET_2HOP_PROMPT_99" in relay_reply,
             "tier2_turn_verified": "ACK:lab-tier2-1:PCERT_LAB_SECRET_TIER2_ONION_77" in tier2_reply,
             "tier2_socks5_atyp_domain": socks_state["atyp"] == 0x03,
+            "tier2_cli_guardrails": tier2_guardrails,
+            "live_tor_v3": live_tor_report,
         }
         report_path = out_dir / "stage4_audit.json"
         report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

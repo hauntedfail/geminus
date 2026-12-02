@@ -92,11 +92,16 @@ func NewUDPPeerEndpoint(
 		sendIntroDir = p2pcrypto.DirHandshakeInitToResp
 		recvIntroDir = p2pcrypto.DirHandshakeRespToInit
 	}
+	introStart, err := p2pcrypto.RandomIntroSlotStart()
+	if err != nil {
+		introStart = 0
+	}
 	ep := &UDPPeerEndpoint{
 		conn:          conn,
 		tags:          p2pcrypto.NewTagTable(),
 		sendIntroRoot: introSecret,
 		sendIntroDir:  sendIntroDir,
+		sendIntroSlot: introStart,
 		peerKey:       peerKey,
 		inFrames:      make(chan []byte, 64),
 		reassembly:    make(map[uint32]*udpReassembly),
@@ -131,6 +136,20 @@ func (u *UDPPeerEndpoint) SilentDrops() uint64 {
 // Kind implements FrameConn.
 func (u *UDPPeerEndpoint) Kind() string {
 	return "udp-direct"
+}
+
+// ResetHandshakeTags switches outgoing UDP tags back to a fresh CSPRNG-randomized
+// introduction slot block so a live responder can accept sequential handshakes
+// in the same epoch without reusing earlier intro tags.
+func (u *UDPPeerEndpoint) ResetHandshakeTags() {
+	introStart, err := p2pcrypto.RandomIntroSlotStart()
+	if err != nil {
+		introStart = 0
+	}
+	u.mu.Lock()
+	u.useSessionTag = false
+	u.sendIntroSlot = introStart
+	u.mu.Unlock()
 }
 
 // ActivateSessionTags switches outgoing and incoming BTP tags to per-packet
@@ -263,8 +282,9 @@ func (u *UDPPeerEndpoint) readLoop() {
 			continue
 		}
 
-		// Record authenticated remote address (supports NAT hole-punching and migration).
-		if u.remoteAddr.Load() == nil {
+		// Record authenticated remote address (supports NAT hole-punching, migration,
+		// and sequential dialers hitting one live responder).
+		if cur := u.remoteAddr.Load(); cur == nil || !cur.IP.Equal(src.IP) || cur.Port != src.Port {
 			addrCopy := *src
 			u.remoteAddr.Store(&addrCopy)
 		}
