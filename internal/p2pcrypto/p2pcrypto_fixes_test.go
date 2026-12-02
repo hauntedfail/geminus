@@ -597,6 +597,8 @@ func TestSaveIdentityConcurrentSavesSafe(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
+	var saveSuccessMu sync.Mutex
+	saveSuccesses := 0
 	errCh := make(chan error, 64)
 	for g := 0; g < 8; g++ {
 		id := idA
@@ -608,8 +610,18 @@ func TestSaveIdentityConcurrentSavesSafe(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < 10; i++ {
 				if err := SaveIdentity(path, myID); err != nil {
-					errCh <- err
-					return
+					if runtime.GOOS == "windows" && isSharingViolation(err) {
+						// On Windows, concurrent os.Open readers omit FILE_SHARE_DELETE;
+						// transient sharing conflicts beyond the retry budget must leave
+						// the installed file uncorrupted.
+					} else {
+						errCh <- err
+						return
+					}
+				} else {
+					saveSuccessMu.Lock()
+					saveSuccesses++
+					saveSuccessMu.Unlock()
 				}
 				loaded, err := LoadIdentity(path)
 				if err != nil {
@@ -628,6 +640,21 @@ func TestSaveIdentityConcurrentSavesSafe(t *testing.T) {
 	for err := range errCh {
 		t.Fatalf("concurrent SaveIdentity/LoadIdentity error: %v", err)
 	}
+	if saveSuccesses == 0 {
+		t.Fatalf("expected at least one concurrent SaveIdentity to succeed")
+	}
+
+	// After concurrent readers exit, replacement must always succeed cleanly.
+	if err := SaveIdentity(path, idB); err != nil {
+		t.Fatalf("final SaveIdentity failed: %v", err)
+	}
+	finalLoaded, err := LoadIdentity(path)
+	if err != nil {
+		t.Fatalf("final LoadIdentity failed: %v", err)
+	}
+	if !finalLoaded.Public().Equal(idB.Public()) {
+		t.Fatalf("final identity mismatch after concurrent saves")
+	}
 
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -637,6 +664,158 @@ func TestSaveIdentityConcurrentSavesSafe(t *testing.T) {
 		if strings.HasPrefix(ent.Name(), ".p2p-id-") {
 			t.Fatalf("leaked temporary identity file: %s", ent.Name())
 		}
+	}
+}
+
+func TestRatchetSkippedKeyRejectedAfterTwoReceiveTransitions(t *testing.T) {
+	_, _, sessI, sessR, _, _ := mustPairSession(t)
+
+	// Epoch 0: seal seq 0, 1, 2; deliver seq 2 first so seq 0 and seq 1 are cached in skipped.
+	ep0Seq0, err := sessI.Seal(1, FrameKindData, []byte("ep0-seq0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep0Seq1, err := sessI.Seal(1, FrameKindData, []byte("ep0-seq1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep0Seq2, err := sessI.Seal(1, FrameKindData, []byte("ep0-seq2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec2, err := sessR.Open(ep0Seq2)
+	if err != nil || string(dec2.Payload) != "ep0-seq2" {
+		t.Fatalf("Open(ep0-seq2): dec=%+v err=%v", dec2, err)
+	}
+
+	// First receive transition: Initiator steps to epoch 1, Responder opens it (prevRecv.epoch == 0).
+	sessI.ForcePCSRatchet()
+	ep1Seq0, err := sessI.Seal(1, FrameKindData, []byte("ep1-seq0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec, err := sessR.Open(ep1Seq0); err != nil || dec.Epoch != 1 {
+		t.Fatalf("Open(ep1-seq0): dec=%+v err=%v", dec, err)
+	}
+
+	// Late delivery within the retained prevRecv window (epoch 0) must still succeed.
+	if dec, err := sessR.Open(ep0Seq1); err != nil || dec.Epoch != 0 || dec.Seq != 1 || string(dec.Payload) != "ep0-seq1" {
+		t.Fatalf("late delivery within prevRecv window failed: dec=%+v err=%v", dec, err)
+	}
+
+	// Complete a round-trip so Responder advances through a second receive transition
+	// (recvEpoch=3, prevRecv.epoch=1; epoch 0 is now strictly older than prevRecv).
+	respEp2, err := sessR.Seal(1, FrameKindData, []byte("resp-ep2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec, err := sessI.Open(respEp2); err != nil || dec.Epoch != 2 {
+		t.Fatalf("Initiator Open(resp-ep2): dec=%+v err=%v", dec, err)
+	}
+	ep3Seq0, err := sessI.Seal(1, FrameKindData, []byte("ep3-seq0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec, err := sessR.Open(ep3Seq0); err != nil || dec.Epoch != 3 {
+		t.Fatalf("Responder Open(ep3-seq0): dec=%+v err=%v", dec, err)
+	}
+
+	// Verify epoch-0 skipped key was pruned when prevRecv advanced past epoch 0.
+	sessR.mu.Lock()
+	_, stillCached := sessR.skipped[skippedKeyID{epoch: 0, seq: 0}]
+	sessR.mu.Unlock()
+	if stillCached {
+		t.Fatalf("stale epoch-0 skipped key was not pruned after advancing past prevRecv window")
+	}
+
+	// Delayed epoch-0 seq 0 must be rejected with ErrEpochRollback.
+	if _, err := sessR.Open(ep0Seq0); err != ErrEpochRollback {
+		t.Fatalf("delayed ep0-seq0 after two receive transitions = %v, want ErrEpochRollback", err)
+	}
+
+	// Defense in depth: even if a stale entry existed in s.skipped, Open must
+	// enforce the prevRecv epoch lower bound BEFORE consulting s.skipped.
+	sessR.mu.Lock()
+	sessR.skipped[skippedKeyID{epoch: 0, seq: 0}] = [32]byte{0x42}
+	sessR.mu.Unlock()
+	if _, err := sessR.Open(ep0Seq0); err != ErrEpochRollback {
+		t.Fatalf("stale skipped entry bypassed prevRecv epoch lower bound: got %v, want ErrEpochRollback", err)
+	}
+}
+
+func TestRatchetRepeatedForcePCSWhilePendingUnconfirmed(t *testing.T) {
+	_, _, sessI, sessR, _, _ := mustPairSession(t)
+
+	// Epoch 0 warm-up.
+	f0, err := sessI.Seal(1, FrameKindData, []byte("ep0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sessR.Open(f0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Initiator steps to epoch 1; first transition frame is lost in transit.
+	sessI.ForcePCSRatchet()
+	lostEp1Seq0, err := sessI.Seal(1, FrameKindData, []byte("lost-ep1-seq0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = lostEp1Seq0
+	if !sessI.HasPendingTransition() {
+		t.Fatalf("expected pending send transition after first step")
+	}
+
+	// Repeated ForcePCSRatchet before peer confirms epoch 1 must NOT replace
+	// pendingSend; it must set deferredSendStep and keep re-attaching epoch 1.
+	sessI.ForcePCSRatchet()
+	sessI.ForcePCSRatchet()
+
+	retransEp1Seq1, err := sessI.Seal(1, FrameKindData, []byte("retrans-ep1-seq1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := sessI.SnapshotState()
+	if snap.SendEpoch != 1 {
+		t.Fatalf("SendEpoch jumped to %d while epoch 1 was unconfirmed, want 1", snap.SendEpoch)
+	}
+	if !sessI.HasPendingTransition() {
+		t.Fatalf("pendingSend was prematurely cleared before peer confirmation")
+	}
+	sessI.mu.Lock()
+	deferred := sessI.deferredSendStep
+	sessI.mu.Unlock()
+	if !deferred {
+		t.Fatalf("expected deferredSendStep=true after repeated ForcePCSRatchet")
+	}
+
+	// Responder recovers cleanly from the retransmitted epoch-1 frame.
+	dec1, err := sessR.Open(retransEp1Seq1)
+	if err != nil || dec1.Epoch != 1 || dec1.Seq != 1 || string(dec1.Payload) != "retrans-ep1-seq1" {
+		t.Fatalf("Responder failed to open retransmitted ep1-seq1: dec=%+v err=%v", dec1, err)
+	}
+
+	// Responder replies on epoch 2, confirming Initiator's epoch 1.
+	respEp2, err := sessR.Seal(1, FrameKindData, []byte("resp-ep2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec2, err := sessI.Open(respEp2)
+	if err != nil || dec2.Epoch != 2 || string(dec2.Payload) != "resp-ep2" {
+		t.Fatalf("Initiator failed to open resp-ep2: dec=%+v err=%v", dec2, err)
+	}
+	if sessI.HasPendingTransition() {
+		t.Fatalf("expected pendingSend cleared after peer confirmed epoch 2")
+	}
+
+	// Deferred step must now trigger automatically on Initiator's next Seal (epoch 3).
+	ep3, err := sessI.Seal(1, FrameKindData, []byte("deferred-ep3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec3, err := sessR.Open(ep3)
+	if err != nil || dec3.Epoch != 3 || string(dec3.Payload) != "deferred-ep3" {
+		t.Fatalf("Responder failed to open deferred ep3: dec=%+v err=%v", dec3, err)
 	}
 }
 

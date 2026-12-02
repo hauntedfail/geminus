@@ -10,13 +10,16 @@ from __future__ import annotations
 
 import hashlib
 import os
+import select
 import shutil
 import signal
 import socket
 import struct
 import subprocess
+import sys
 import time
 from pathlib import Path
+from typing import IO
 
 LIVE_TOR_SECRET = "PCERT_LAB_SECRET_LIVE_TOR_V3_88"
 
@@ -39,6 +42,35 @@ def reserve_loopback_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _readline_bounded(
+    stream: IO[str],
+    buf: bytearray,
+    deadline: float,
+) -> tuple[str | None, bool]:
+    """Read one newline-terminated line before `deadline` without blocking mid-line."""
+    fd = stream.fileno()
+    while True:
+        nl = buf.find(b"\n")
+        if nl != -1:
+            raw_line = bytes(buf[:nl + 1])
+            del buf[:nl + 1]
+            return raw_line.decode("utf-8", errors="replace"), False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, False
+        ready, _, _ = select.select([stream], [], [], remaining)
+        if not ready:
+            return None, False
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            if buf:
+                raw_line = bytes(buf)
+                buf.clear()
+                return raw_line.decode("utf-8", errors="replace"), True
+            return None, True
+        buf.extend(chunk)
+
+
 def wait_ready_parsed(
     proc: subprocess.Popen[str],
     proc_name: str,
@@ -47,10 +79,11 @@ def wait_ready_parsed(
 ) -> dict[str, str]:
     """Read stdout lines until a READY line appears and parse labelled fields safely."""
     assert proc.stdout is not None
-    deadline = time.time() + timeout_s
+    deadline = time.monotonic() + timeout_s
     seen: list[str] = []
-    while time.time() < deadline:
-        line = proc.stdout.readline()
+    buf = bytearray()
+    while time.monotonic() < deadline:
+        line, eof = _readline_bounded(proc.stdout, buf, deadline)
         if line:
             stripped = line.strip()
             seen.append(stripped)
@@ -70,12 +103,15 @@ def wait_ready_parsed(
                     result.setdefault("mode", positional[0])
                     result.setdefault("addr", positional[1])
                 return result
-        if proc.poll() is not None:
+        if proc.poll() is not None and (eof or not line):
             err = proc.stderr.read() if proc.stderr else ""
             raise RuntimeError(
                 f"{proc_name} exited early (rc={proc.returncode}); seen={seen!r}; stderr={err.strip()!r}"
             )
-        time.sleep(0.05)
+        if eof:
+            time.sleep(0.05)
+    if buf:
+        seen.append(buf.decode("utf-8", errors="replace").strip())
     raise TimeoutError(f"timed out waiting for {expected_prefix} from {proc_name}; seen={seen!r}")
 
 
@@ -122,6 +158,76 @@ def find_tor_binary() -> str | None:
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
     return None
+
+
+def discover_default_route_interface() -> str | None:
+    """Return the active non-loopback default-route network interface name, or None."""
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(
+                ["route", "-n", "get", "default"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+        except OSError:
+            return None
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("interface:"):
+                    iface = stripped.split(":", 1)[1].strip()
+                    if iface and not iface.startswith("lo"):
+                        return iface
+        return None
+    try:
+        res = subprocess.run(
+            ["ip", "route", "get", "1.1.1.1"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except OSError:
+        return None
+    if res.returncode == 0:
+        tokens = res.stdout.split()
+        for idx, tok in enumerate(tokens[:-1]):
+            if tok == "dev":
+                iface = tokens[idx + 1].strip()
+                if iface and not iface.startswith("lo"):
+                    return iface
+    return None
+
+
+def audit_onion_dns_queries(pcap_path: Path, onion_host: str, repo: Path) -> list[str]:
+    """Extract DNS queries from pcap and return any targeting `.onion` or containing `onion_host`."""
+    res = subprocess.run(
+        ["tshark", "-r", str(pcap_path), "-Y", "dns", "-T", "fields", "-e", "dns.qry.name"],
+        cwd=str(repo), capture_output=True, text=True, check=True,
+    )
+    host_lc = onion_host.strip().rstrip(".").lower()
+    onion_label = host_lc[:-6] if host_lc.endswith(".onion") else host_lc
+    leaked: list[str] = []
+    for raw_line in res.stdout.splitlines():
+        for part in raw_line.split(","):
+            name = part.strip().rstrip(".").lower()
+            if not name:
+                continue
+            if name.endswith(".onion") or (host_lc and host_lc in name) or (onion_label and onion_label in name):
+                leaked.append(name)
+    return leaked
+
+
+def _stop_tcpdump(proc: subprocess.Popen[bytes] | subprocess.Popen[str] | None) -> None:
+    if proc is None:
+        return
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                proc.kill()
+                proc.wait()
 
 
 def _audit_stream_frame_buckets(pcap_path: Path, target_port: int, repo: Path) -> tuple[list[int], list[int]]:
@@ -198,8 +304,15 @@ def run_live_tor_v3_test(
 
     tor_proc: subprocess.Popen[str] | None = None
     node_proc: subprocess.Popen[str] | None = None
-    tcpdump_proc: subprocess.Popen[bytes] | None = None
+    tcpdump_proc: subprocess.Popen[str] | None = None
+    ext_tcpdump_proc: subprocess.Popen[str] | None = None
     tor_pcap = out_dir / "stage4_live_tor.pcap"
+    ext_dns_pcap = out_dir / "stage4_live_tor_ext_dns.pcap"
+
+    ext_iface = discover_default_route_interface()
+    if not ext_iface:
+        raise RuntimeError("could not discover active non-loopback default-route interface for external DNS audit")
+    loopback_iface = "lo0" if sys.platform == "darwin" else "lo"
 
     try:
         node_proc = subprocess.Popen(
@@ -224,10 +337,12 @@ def run_live_tor_v3_test(
         assert tor_proc.stdout is not None
         bootstrapped = False
         onion_host = ""
-        bootstrap_deadline = time.time() + 120.0
+        bootstrap_deadline = time.monotonic() + 120.0
         tor_log_tail: list[str] = []
-        while time.time() < bootstrap_deadline:
-            line = tor_proc.stdout.readline()
+        tor_buf = bytearray()
+        while time.monotonic() < bootstrap_deadline:
+            step_deadline = min(bootstrap_deadline, time.monotonic() + 0.5) if bootstrapped else bootstrap_deadline
+            line, eof = _readline_bounded(tor_proc.stdout, tor_buf, step_deadline)
             if line:
                 s = line.strip()
                 tor_log_tail.append(s)
@@ -239,21 +354,33 @@ def run_live_tor_v3_test(
                 onion_host = (tor_hs / "hostname").read_text(encoding="utf-8").strip()
                 if onion_host.endswith(".onion") and len(onion_host) == 62:
                     break
-            if tor_proc.poll() is not None:
+            if tor_proc.poll() is not None and (eof or not line):
                 raise RuntimeError(f"tor exited early ({tor_proc.returncode}): {tor_log_tail}")
-            if not line:
+            if eof:
                 time.sleep(0.1)
 
         if not bootstrapped or not onion_host:
+            if tor_buf:
+                tor_log_tail.append(tor_buf.decode("utf-8", errors="replace").strip())
             raise TimeoutError(f"tor bootstrap/onion timeout: bootstrapped={bootstrapped} tail={tor_log_tail}")
 
-        # Start loopback capture on Tor SOCKS5 + HS backend + DNS port 53 before dialing.
+        # Start loopback capture on Tor SOCKS5 + HS backend + DNS port 53 AND external-interface DNS capture.
         bpf = f"port {socks_port} or port {hs_backend_port} or port 53"
         tcpdump_proc = subprocess.Popen(
-            ["tcpdump", "--immediate-mode", "-B", "8192", "-i", "lo0", "-U", "-w", str(tor_pcap), bpf],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ["tcpdump", "--immediate-mode", "-B", "8192", "-i", loopback_iface, "-U", "-w", str(tor_pcap), bpf],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        )
+        ext_tcpdump_proc = subprocess.Popen(
+            ["tcpdump", "--immediate-mode", "-B", "8192", "-i", ext_iface, "-U", "-w", str(ext_dns_pcap), "port 53"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
         )
         time.sleep(1.0)
+        if tcpdump_proc.poll() is not None:
+            err = tcpdump_proc.stderr.read() if tcpdump_proc.stderr else ""
+            raise RuntimeError(f"loopback tcpdump on {loopback_iface} exited early ({tcpdump_proc.returncode}): {err.strip()!r}")
+        if ext_tcpdump_proc.poll() is not None:
+            err = ext_tcpdump_proc.stderr.read() if ext_tcpdump_proc.stderr else ""
+            raise RuntimeError(f"external DNS tcpdump on {ext_iface} exited early ({ext_tcpdump_proc.returncode}): {err.strip()!r}")
 
         # New v3 onion descriptors can take ~15-60s to propagate to HSDirs; retry cleanly.
         dial_reply = ""
@@ -282,9 +409,10 @@ def run_live_tor_v3_test(
             time.sleep(10.0)
 
         time.sleep(1.0)
-        tcpdump_proc.send_signal(signal.SIGINT)
-        tcpdump_proc.wait(timeout=5)
+        _stop_tcpdump(tcpdump_proc)
         tcpdump_proc = None
+        _stop_tcpdump(ext_tcpdump_proc)
+        ext_tcpdump_proc = None
 
         raw = tor_pcap.read_bytes()
         lower = raw.lower()
@@ -296,6 +424,7 @@ def run_live_tor_v3_test(
             cwd=str(repo), capture_output=True, text=True, check=True,
         )
         dns_count = len([l for l in dns_res.stdout.splitlines() if l.strip()])
+        ext_onion_queries = audit_onion_dns_queries(ext_dns_pcap, onion_host, repo)
         l2_sizes, l2_bad = _audit_stream_frame_buckets(tor_pcap, hs_backend_port, repo)
 
         turn_ok = f"ACK:lab-tor-v3-live:{LIVE_TOR_SECRET}" in dial_reply
@@ -306,6 +435,7 @@ def run_live_tor_v3_test(
             and turn_ok
             and len(hits) == 0
             and dns_count == 0
+            and len(ext_onion_queries) == 0
             and len(l2_sizes) >= 4
             and len(l2_bad) == 0
         )
@@ -324,17 +454,17 @@ def run_live_tor_v3_test(
             "pcap_bytes": len(raw),
             "forbidden_wire_token_hits": hits,
             "dns_queries_in_pcap": dns_count,
+            "external_dns_iface": ext_iface,
+            "external_dns_pcap_path": str(ext_dns_pcap),
+            "external_dns_pcap_sha256": sha256_file(ext_dns_pcap),
+            "external_onion_dns_queries": len(ext_onion_queries),
             "l2_frame_count": len(l2_sizes),
             "l2_frame_sizes_unique": sorted(set(l2_sizes)),
             "l2_non_bucket_count": len(l2_bad),
         }
     finally:
-        if tcpdump_proc is not None:
-            tcpdump_proc.terminate()
-            try:
-                tcpdump_proc.wait(timeout=3)
-            except Exception:
-                tcpdump_proc.kill()
+        for cap in (tcpdump_proc, ext_tcpdump_proc):
+            _stop_tcpdump(cap)
         for p in (node_proc, tor_proc):
             if p is not None and p.poll() is None:
                 p.terminate()

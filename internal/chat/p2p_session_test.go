@@ -51,7 +51,7 @@ func setupP2PTestKeys(t *testing.T) (dir string, clientID, peerID *p2pcrypto.Pee
 		t.Fatal(err)
 	}
 	ownerKeyPath = filepath.Join(dir, "owner.key")
-	if err := os.WriteFile(ownerKeyPath, []byte(hex.EncodeToString(ownerPriv.Seed())+"\n"), 0o600); err != nil {
+	if err := p2pcrypto.WritePrivateFileAtomic(ownerKeyPath, []byte(hex.EncodeToString(ownerPriv.Seed())+"\n")); err != nil {
 		t.Fatal(err)
 	}
 	return dir, clientID, peerID, ownerPub, clientKeyPath, peerPubPath, ownerKeyPath
@@ -203,6 +203,55 @@ func TestP2PChatTier2RejectsUDPAndInvalidTier(t *testing.T) {
 				"--p2p-udp", "127.0.0.1:9999",
 			},
 			wantErr: "invalid --p2p-tier 3",
+		},
+		{
+			name: "tier2-clearnet-onion-rejected",
+			args: []string{
+				"--p2p", "--p2p-tier", "2",
+				"--p2p-identity", clientKeyPath,
+				"--p2p-peer-pub", peerPubPath,
+				"--p2p-owner-key", ownerKeyPath,
+				"--p2p-tor-socks5", "127.0.0.1:9050",
+				"--p2p-onion", "example.com:443",
+			},
+			wantErr: ".onion",
+		},
+		{
+			name: "tier2-v2-onion-rejected",
+			args: []string{
+				"--p2p", "--p2p-tier", "2",
+				"--p2p-identity", clientKeyPath,
+				"--p2p-peer-pub", peerPubPath,
+				"--p2p-owner-key", ownerKeyPath,
+				"--p2p-tor-socks5", "127.0.0.1:9050",
+				"--p2p-onion", "shortonionhost16.onion:443",
+			},
+			wantErr: "56-char",
+		},
+		{
+			name: "conflicting-udp-and-tor-rejected",
+			args: []string{
+				"--p2p",
+				"--p2p-identity", clientKeyPath,
+				"--p2p-peer-pub", peerPubPath,
+				"--p2p-owner-key", ownerKeyPath,
+				"--p2p-udp", "127.0.0.1:9999",
+				"--p2p-tor-socks5", "127.0.0.1:9050",
+				"--p2p-onion", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:443",
+			},
+			wantErr: "only one P2P bearer",
+		},
+		{
+			name: "conflicting-relay-and-partial-hop-rejected",
+			args: []string{
+				"--p2p",
+				"--p2p-identity", clientKeyPath,
+				"--p2p-peer-pub", peerPubPath,
+				"--p2p-owner-key", ownerKeyPath,
+				"--p2p-relay", "ws://127.0.0.1:8080/v1/events",
+				"--p2p-hop1", "ws://127.0.0.1:8081/v1/events",
+			},
+			wantErr: "--p2p-hop1 and --p2p-hop2 must both be set",
 		},
 	} {
 		var stdout, stderr bytes.Buffer

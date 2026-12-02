@@ -42,23 +42,34 @@ func (s *Session) clearPendingSendLocked() {
 	s.pendingSend.prevLocalKEM = nil
 	s.pendingSend.ratchetHdr = nil
 	s.pendingSend = nil
+	if s.deferredSendStep {
+		s.needSendStep = true
+		s.deferredSendStep = false
+	}
 }
 
 // prepareSendTransitionLocked initiates a fresh X25519 + ML-KEM-768 ratchet step
-// when scheduled, or re-attaches the unacknowledged pending transition header so
-// a lost or reordered UDP transition datagram never wedges the session.
+// when scheduled and no outgoing transition is awaiting peer confirmation, or
+// re-attaches the unacknowledged pending transition header so a lost or reordered
+// UDP transition datagram never wedges the session.
 //
-// PCS healing note: a single outgoing step protects against symmetric-only or
-// sender-side compromise, whereas recovery from full responder DH+KEM private key
-// compromise requires 1-RTT (two half-steps, one in each direction) so the
-// compromised peer rotates its own DH and ML-KEM-768 keypairs.
+// PCS healing note: a single outgoing half-step replaces only the sender's root
+// and sending chain keys, healing the sending direction against symmetric-only
+// or sender-ephemeral compromise. Peer frames sealed before the peer takes its
+// own step still use the prior receive chain, and recovery from full responder
+// DH+KEM private-key compromise also requires the peer's step — completing
+// 1-RTT (two half-steps, one in each direction) for full bidirectional PCS.
 func (s *Session) prepareSendTransitionLocked() (flags uint8, kemEpoch uint16, ratchetHdr []byte, err error) {
-	canAutoStep := s.kemInterval > 0 && s.sentInEpoch >= s.kemInterval && s.pendingSend == nil
+	if s.pendingSend != nil {
+		if s.needSendStep {
+			s.deferredSendStep = true
+			s.needSendStep = false
+		}
+		return flagHasDH | flagHasKEMCT | flagHasKEMEK, s.pendingSend.kemEpoch, s.pendingSend.ratchetHdr, nil
+	}
+	canAutoStep := s.kemInterval > 0 && s.sentInEpoch >= s.kemInterval
 	shouldStep := (s.needSendStep || canAutoStep) && s.remoteDH != nil && s.remoteKEM != nil
 	if !shouldStep {
-		if s.pendingSend != nil {
-			return flagHasDH | flagHasKEMCT | flagHasKEMEK, s.pendingSend.kemEpoch, s.pendingSend.ratchetHdr, nil
-		}
 		return 0, s.kemEpoch, nil, nil
 	}
 
@@ -149,23 +160,19 @@ func (s *Session) storeSkippedLocked(newSkipped map[skippedKeyID][32]byte) {
 	}
 }
 
-func (s *Session) pruneReplayTrackersLocked() {
+func (s *Session) pruneOldReceiveStateLocked() {
 	if !s.prevRecv.valid {
 		return
 	}
 	minKeep := s.prevRecv.epoch
+	for id, k := range s.skipped {
+		if id.epoch < minKeep {
+			Zeroize(k[:])
+			delete(s.skipped, id)
+		}
+	}
 	for ep := range s.replay {
-		if ep >= minKeep {
-			continue
-		}
-		inSkipped := false
-		for id := range s.skipped {
-			if id.epoch == ep {
-				inSkipped = true
-				break
-			}
-		}
-		if !inSkipped {
+		if ep < minKeep {
 			delete(s.replay, ep)
 		}
 	}
@@ -272,6 +279,12 @@ func (s *Session) Open(wire []byte) (*DecodedFrame, error) {
 		return nil, ErrRatchetAuthFail
 	}
 
+	if epoch < s.recvEpoch {
+		if !s.prevRecv.valid || epoch != s.prevRecv.epoch {
+			return nil, ErrEpochRollback
+		}
+	}
+
 	if sk, ok := s.skipped[skippedKeyID{epoch: epoch, seq: seq}]; ok {
 		nonce := frameNonce(s.recvDirByte(), epoch, seq)
 		plain, err := e2ee.OpenAEAD(sk[:], nonce[:], sealed, aad)
@@ -290,9 +303,6 @@ func (s *Session) Open(wire []byte) (*DecodedFrame, error) {
 	}
 
 	if epoch < s.recvEpoch {
-		if !s.prevRecv.valid || epoch != s.prevRecv.epoch {
-			return nil, ErrEpochRollback
-		}
 		return s.openPrevEpochLocked(epoch, kemEpoch, seq, sealed, aad)
 	}
 
@@ -434,7 +444,7 @@ func (s *Session) Open(wire []byte) (*DecodedFrame, error) {
 		if kemEpoch > s.kemEpoch {
 			s.kemEpoch = kemEpoch
 		}
-		s.pruneReplayTrackersLocked()
+		s.pruneOldReceiveStateLocked()
 	}
 
 	Zeroize(s.recvChainKey[:])

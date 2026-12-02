@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -126,16 +127,84 @@ type storedIdentity struct {
 	KEMSeed  string `json:"kem_seed"`
 }
 
-// SaveIdentity persists a PeerIdentity atomically with 0600 / owner-only ACL
-// file protection. Missing parent directories are created with 0700 mode;
-// existing parent directories are left unmodified.
-func SaveIdentity(path string, id *PeerIdentity) error {
-	if id == nil || len(id.SignPriv) != ed25519.PrivateKeySize || id.DHPriv == nil || id.KEMPriv == nil {
-		return ErrInvalidIdentity
-	}
+// WritePrivateFileAtomic writes data to path with owner-only file protection
+// (0600 on Unix; creation-time protected owner-only DACL on Windows). Missing
+// parent directories are created with IdentityDirMode (0700); existing parent
+// directories are left unmodified.
+//
+// Replacement semantics:
+//   - On Unix, the staging file is synced, closed, and installed atomically
+//     via os.Rename.
+//   - On Windows, Go does not guarantee unconditional atomic replacement over
+//     an open destination file because os.Open omits FILE_SHARE_DELETE. The
+//     staging file is created with a protected owner-only security descriptor
+//     before any bytes are written, synced, closed, and installed via
+//     MoveFileExW (MOVEFILE_REPLACE_EXISTING) with bounded retry on transient
+//     sharing conflicts. If a reader holds the destination open past the retry
+//     budget, the staging file is removed, the existing destination remains
+//     intact, and the error is returned.
+func WritePrivateFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, IdentityDirMode); err != nil {
 		return fmt.Errorf("p2pcrypto: create key dir: %w", err)
+	}
+	f, err := createPrivateTempFile(dir, ".p2p-id-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmp)
+		}
+	}()
+
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("p2pcrypto: write private file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("p2pcrypto: sync private file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("p2pcrypto: close private file: %w", err)
+	}
+	if err := replacePrivateFile(tmp, path); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
+}
+
+// ReadPrivateFileChecked opens path once, verifies on the open file handle
+// that the target is a regular file owned by the current user with owner-only
+// permissions/ACL (eliminating path-based TOCTOU races), and reads its
+// contents from that same handle.
+func ReadPrivateFileChecked(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("p2pcrypto: open private file: %w", err)
+	}
+	defer f.Close()
+
+	if err := checkPrivateFileHandle(f); err != nil {
+		return nil, err
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, fmt.Errorf("p2pcrypto: read private file: %w", err)
+	}
+	return raw, nil
+}
+
+// SaveIdentity persists a PeerIdentity with 0600 / creation-time owner-only
+// ACL file protection via WritePrivateFileAtomic. Missing parent directories
+// are created with 0700 mode; existing parent directories are left unmodified.
+func SaveIdentity(path string, id *PeerIdentity) error {
+	if id == nil || len(id.SignPriv) != ed25519.PrivateKeySize || id.DHPriv == nil || id.KEMPriv == nil {
+		return ErrInvalidIdentity
 	}
 	rec := storedIdentity{
 		Version:  1,
@@ -149,45 +218,16 @@ func SaveIdentity(path string, id *PeerIdentity) error {
 	}
 	defer Zeroize(data)
 
-	f, err := os.CreateTemp(dir, ".p2p-id-*.tmp")
-	if err != nil {
-		return fmt.Errorf("p2pcrypto: create temp key file: %w", err)
-	}
-	tmp := f.Name()
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = os.Remove(tmp)
-		}
-	}()
-
-	if err := restrictIdentityFilePermissions(tmp); err != nil {
-		_ = f.Close()
-		return err
-	}
-	_, writeErr := f.Write(data)
-	closeErr := f.Close()
-	if writeErr != nil {
-		return fmt.Errorf("p2pcrypto: write key file: %w", writeErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("p2pcrypto: close key file: %w", closeErr)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("p2pcrypto: install key file: %w", err)
-	}
-	renamed = true
-	return nil
+	return WritePrivateFileAtomic(path, data)
 }
 
-// LoadIdentity loads a PeerIdentity and refuses files accessible to other users.
+// LoadIdentity loads a PeerIdentity through ReadPrivateFileChecked and refuses
+// non-regular files, files not owned by the current user, or files accessible
+// to other principals.
 func LoadIdentity(path string) (*PeerIdentity, error) {
-	if err := checkIdentityFilePermissions(path); err != nil {
-		return nil, err
-	}
-	raw, err := os.ReadFile(path)
+	raw, err := ReadPrivateFileChecked(path)
 	if err != nil {
-		return nil, fmt.Errorf("p2pcrypto: read key file: %w", err)
+		return nil, err
 	}
 	defer Zeroize(raw)
 

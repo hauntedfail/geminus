@@ -52,10 +52,27 @@ func serveEndpointTurns(
 	ownerPubs []ed25519.PublicKey,
 	emitCover bool,
 	serveLoop bool,
+	turnTimeout time.Duration,
+	onTurnTimeout func(),
 	handler TurnHandler,
 ) error {
 	for {
-		err := ep.ServeOneTurn(ctx, ownerPubs, p2pcrypto.DefaultCoalesceWindow, emitCover, handler)
+		turnCtx := ctx
+		var turnCancel context.CancelFunc
+		var stopTurn func() bool
+		if turnTimeout > 0 {
+			turnCtx, turnCancel = context.WithTimeout(ctx, turnTimeout)
+			if onTurnTimeout != nil {
+				stopTurn = context.AfterFunc(turnCtx, onTurnTimeout)
+			}
+		}
+		err := ep.ServeOneTurn(turnCtx, ownerPubs, p2pcrypto.DefaultCoalesceWindow, emitCover, handler)
+		if stopTurn != nil {
+			stopTurn()
+		}
+		if turnCancel != nil {
+			turnCancel()
+		}
 		if !serveLoop {
 			return err
 		}
@@ -84,14 +101,18 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 	bridgeCmd := fs.String("bridge-cmd", "", "optional JSON-lines stdio bridge worker command (e.g. geminish p2p-exec)")
 	emitCover := fs.Bool("cover", false, "emit constant-cadence cover ticks during turns")
 	serveLoop := fs.Bool("serve", false, "keep accepting sequential turns/connections until stopped")
+	connTimeout := fs.Duration("conn-timeout", 60*time.Second, "per-connection handshake/turn deadline for TCP node mode")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
+	if *connTimeout <= 0 {
+		return errors.New("--conn-timeout must be positive")
+	}
 	if *echoCmd != "" && *bridgeCmd != "" {
 		return errors.New("--exec and --bridge-cmd are mutually exclusive")
 	}
-	tier, err := validateNodeTierAndBearer(*tierNum, *udpListen, *tcpListen, *relayURL)
+	tier, normalizedTCP, err := validateNodeTierAndBearer(*tierNum, *udpListen, *tcpListen, *relayURL)
 	if err != nil {
 		return err
 	}
@@ -119,7 +140,7 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 
 	var worker *bridgeWorker
 	if *bridgeCmd != "" {
-		worker, err = newBridgeWorker(*bridgeCmd, hex.EncodeToString(localID.SignPub), hex.EncodeToString(ownerPubBytes))
+		worker, err = newBridgeWorker(*bridgeCmd, hex.EncodeToString(localID.SignPub), hex.EncodeToString(ownerPubBytes), *storeDir)
 		if err != nil {
 			return err
 		}
@@ -151,7 +172,7 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 	allowedPeers := []p2pcrypto.PeerPublic{clientPub}
 
 	if *tcpListen != "" {
-		return runCLITCPNode(ctx, *tcpListen, localID, allowedPeers, tier, store, ownerPubs, *emitCover, *serveLoop, handler, stdout)
+		return runCLITCPNode(ctx, normalizedTCP, localID, allowedPeers, tier, store, ownerPubs, *emitCover, *serveLoop, *connTimeout, handler, stdout)
 	}
 
 	var bearer FrameConn
@@ -189,7 +210,7 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return serveEndpointTurns(ctx, ep, ownerPubs, *emitCover, *serveLoop, handler)
+	return serveEndpointTurns(ctx, ep, ownerPubs, *emitCover, *serveLoop, 0, nil, handler)
 }
 
 func runCLITCPNode(
@@ -202,6 +223,7 @@ func runCLITCPNode(
 	ownerPubs []ed25519.PublicKey,
 	emitCover bool,
 	serveLoop bool,
+	connTimeout time.Duration,
 	handler TurnHandler,
 	stdout io.Writer,
 ) error {
@@ -210,7 +232,34 @@ func runCLITCPNode(
 		return err
 	}
 	defer func() { _ = ln.Close() }()
+	// Verify the actual OS-bound socket address is loopback for Tier 2 (#11).
+	if tier == p2pwire.ModeP2PPrivacyTier2 {
+		if err := verifyLoopbackListener(ln); err != nil {
+			return err
+		}
+	}
 	fmt.Fprintf(stdout, "READY TCP %s\n", ln.Addr().String())
+
+	handleConn := func(rawConn net.Conn, loop bool) error {
+		defer func() { _ = rawConn.Close() }()
+		// Interrupt blocked handshake/turn reads promptly on service ctx cancel (#17).
+		stopConn := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
+		defer stopConn()
+
+		hsCtx, hsCancel := context.WithTimeout(ctx, connTimeout)
+		stopHS := context.AfterFunc(hsCtx, func() { _ = rawConn.Close() })
+		ep, err := AcceptSession(hsCtx, WrapStreamFrameConn(rawConn), localID, allowedPeers, tier, store)
+		stopHS()
+		hsCancel()
+		if err != nil {
+			return err
+		}
+		turnTimeout := time.Duration(0)
+		if loop {
+			turnTimeout = connTimeout
+		}
+		return serveEndpointTurns(ctx, ep, ownerPubs, emitCover, loop, turnTimeout, func() { _ = rawConn.Close() }, handler)
+	}
 
 	if !serveLoop {
 		stopAccept := context.AfterFunc(ctx, func() { _ = ln.Close() })
@@ -222,12 +271,7 @@ func runCLITCPNode(
 			}
 			return err
 		}
-		defer func() { _ = rawConn.Close() }()
-		ep, err := AcceptSession(ctx, WrapStreamFrameConn(rawConn), localID, allowedPeers, tier, store)
-		if err != nil {
-			return err
-		}
-		return serveEndpointTurns(ctx, ep, ownerPubs, emitCover, false, handler)
+		return handleConn(rawConn, false)
 	}
 
 	stopAccept := context.AfterFunc(ctx, func() { _ = ln.Close() })
@@ -240,11 +284,7 @@ func runCLITCPNode(
 			}
 			return err
 		}
-		ep, err := AcceptSession(ctx, WrapStreamFrameConn(rawConn), localID, allowedPeers, tier, store)
-		if err == nil {
-			_ = serveEndpointTurns(ctx, ep, ownerPubs, emitCover, true, handler)
-		}
-		_ = rawConn.Close()
+		_ = handleConn(rawConn, true)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -273,6 +313,10 @@ func runCLIDial(ctx context.Context, args []string, stdout io.Writer) error {
 	if *timeout <= 0 {
 		return errors.New("--timeout must be positive")
 	}
+	bearerKind, err := validateDialBearerFlags(*udpAddr, *relayURL, *hop1URL, *hop2URL, *torProxy, *onionAddr)
+	if err != nil {
+		return err
+	}
 
 	localID, err := p2pcrypto.LoadIdentity(*idPath)
 	if err != nil {
@@ -292,8 +336,8 @@ func runCLIDial(ctx context.Context, args []string, stdout io.Writer) error {
 
 	tier := p2pwire.ModeP2PPrivacyTier1
 	var bearer FrameConn
-	switch {
-	case *udpAddr != "":
+	switch bearerKind {
+	case "udp":
 		intro, err := p2pcrypto.PairStaticIntroSecret(localID, peerPub)
 		if err != nil {
 			return err
@@ -312,7 +356,7 @@ func runCLIDial(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 		defer func() { _ = udpEP.Close() }()
 		bearer = udpEP
-	case *hop1URL != "" && *hop2URL != "":
+	case "relay2":
 		slotIn, err := ParseSlotHex(*slotInHex)
 		if err != nil {
 			return err
@@ -327,7 +371,7 @@ func runCLIDial(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 		defer func() { _ = rc.Close() }()
 		bearer = rc
-	case *relayURL != "":
+	case "relay1":
 		slotIn, err := ParseSlotHex(*slotInHex)
 		if err != nil {
 			return err
@@ -342,7 +386,7 @@ func runCLIDial(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 		defer func() { _ = rc.Close() }()
 		bearer = rc
-	case *torProxy != "" && *onionAddr != "":
+	case "tor":
 		tier = p2pwire.ModeP2PPrivacyTier2
 		tc, err := DialSOCKS5(dialCtx, *torProxy, *onionAddr)
 		if err != nil {

@@ -72,7 +72,7 @@ A prompt qualifies when its signature verifies for this session, persona and har
 
 Output is read as it is printed, written back in signed pieces at most every two seconds, and ends with a final piece; a failed run ends with a final piece that says why, with the program's own error output.
 
-In opt-in P2P Privacy mode, `geminised node --bridge-cmd` runs `plugin/geminish/p2p_bridge.py` (`cli.py p2p-exec`), a fail-closed JSONL stdio worker that verifies canonical Ed25519 owner signatures bound to `target_peer_pubkey`, rejects duplicate `(target_peer, session_id, turn_nonce)` replays, and streams harness output back to `geminised` without Honcho or push.
+In opt-in P2P Privacy mode, `geminised node --bridge-cmd` runs `plugin/geminish/p2p_bridge.py` (`cli.py p2p-exec`), a fail-closed JSONL stdio worker that verifies canonical Ed25519 owner signatures bound to `target_peer_pubkey`, rejects duplicate `(target_peer, session_id, turn_nonce)` replays, and streams local agent runtime output back to `geminised` without Honcho or push.
 
 ## Trust
 

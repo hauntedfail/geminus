@@ -147,6 +147,11 @@ func validateP2PConfig(cfg p2pConfig) (p2pwire.TransportMode, error) {
 	} else if hasTor {
 		tier = p2pwire.ModeP2PPrivacyTier2
 	}
+	if hasTor {
+		if err := p2p.ValidateOnionTarget(cfg.onionAddr); err != nil {
+			return 0, fmt.Errorf("invalid --p2p-onion: %w", err)
+		}
+	}
 	if cfg.identity == "" || cfg.peerPub == "" || cfg.ownerKey == "" {
 		return 0, errors.New("--p2p-identity, --p2p-peer-pub, and --p2p-owner-key are required")
 	}

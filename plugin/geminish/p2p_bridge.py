@@ -25,6 +25,7 @@ from .p2p_wire import verify_prompt_for_target
 DEFAULT_TIMEOUT = 3600.0
 DEFAULT_MAX_REPLAY_ENTRIES = 10_000
 VALID_MODES = ("", "auto", "read-only", "accept-edits", "bypass", "manual")
+_DEFAULT_MODES = ("", "auto")
 _MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@#\[\]+-]{0,127}\Z")
 _EFFORT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z")
 _EXIT_STATUS_RE = re.compile(r"exited with status (\d+)")
@@ -43,6 +44,16 @@ _MODE_ARGS: dict[str, dict[str, tuple[str, ...]]] = {
 }
 
 
+def _resolve_mode_args(runtime_id: str, mode: str) -> tuple[tuple[str, ...] | None, str]:
+    """Return CLI mode args for `runtime_id`, rejecting explicit modes the runtime cannot enforce."""
+    if mode in _DEFAULT_MODES:
+        return (), ""
+    supported = _MODE_ARGS.get(runtime_id, {})
+    if mode not in supported:
+        return None, f"runtime '{runtime_id}' does not support tuning.mode={mode!r}"
+    return supported[mode], ""
+
+
 class ReplayGuard:
     """Bounded replay detector for `(target_peer, session_id, turn_nonce)` tuples."""
 
@@ -51,19 +62,22 @@ class ReplayGuard:
         self._state_path = Path(state_path) if state_path else None
         self._lock = threading.Lock()
         self._seen: OrderedDict[tuple[str, str, str], None] = OrderedDict()
-        if self._state_path is not None and self._state_path.exists():
+        if self._state_path is not None:
             try:
-                for raw in self._state_path.read_text(encoding="utf-8").splitlines():
-                    try:
-                        rec = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if isinstance(rec, dict):
-                        key = (str(rec.get("p", "")), str(rec.get("s", "")), str(rec.get("n", "")))
-                        if all(key):
-                            self._remember(key)
-            except OSError:
-                pass
+                content = self._state_path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                content = ""
+            for lineno, raw in enumerate(content.splitlines(), 1):
+                line = raw.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if not isinstance(rec, dict):
+                    raise ValueError(f"invalid replay state record at line {lineno}: expected JSON object")
+                key = (str(rec.get("p", "")), str(rec.get("s", "")), str(rec.get("n", "")))
+                if not all(key):
+                    raise ValueError(f"invalid replay state record at line {lineno}: missing p/s/n fields")
+                self._remember(key)
 
     def _remember(self, key: tuple[str, str, str]) -> None:
         self._seen[key] = None
@@ -195,6 +209,9 @@ def _execute_via_bridge(
     for name, val in (("model", model), ("effort", effort)):
         if val and name not in harness.options:
             return 1, "", f"{harness.name} has no {name} setting", ""
+    extra, mode_err = _resolve_mode_args(harness.id, mode)
+    if extra is None:
+        return 1, "", mode_err, ""
 
     providers: set[str] = set()
     if harness.id == "hermes" and model:
@@ -209,7 +226,7 @@ def _execute_via_bridge(
 
     sid = request["session_id"]
     native = native_sessions.get(sid) if native_sessions is not None else None
-    tune, extra = tuple(harness.tuning(model, effort)), _MODE_ARGS.get(harness.id, {}).get(mode, ())
+    tune = tuple(harness.tuning(model, effort))
     use_stream = probe_stream_json(harness.id, binary, env=bridge.shell_env())
 
     for name, line in preludes:
@@ -249,12 +266,18 @@ def verify_and_execute_prompt(
     if tuning is None:
         return _output_envelope(sid, nonce, exit_code=1, error=f"verification failed: {tuning_err}", ts=int(clock()))
 
+    runtime = str(envelope.get("runtime") or "").strip()
+    if runtime:
+        _, mode_err = _resolve_mode_args(runtime, tuning["mode"])
+        if mode_err:
+            return _output_envelope(sid, nonce, exit_code=1, error=f"verification failed: {mode_err}", ts=int(clock()))
+
     guard, peer_hex = (_DEFAULT_REPLAY_GUARD if replay_guard is None else replay_guard), peer_bytes.hex()
     if not guard.check_and_mark(peer_hex, sid, nonce):
         return _output_envelope(sid, nonce, exit_code=1, error="replay rejected: duplicate turn_nonce for session", ts=int(clock()))
 
     request = {
-        "session_id": sid, "turn_nonce": nonce, "runtime": str(envelope.get("runtime") or "").strip(),
+        "session_id": sid, "turn_nonce": nonce, "runtime": runtime,
         "cwd": _resolve_cwd(str(envelope.get("cwd") or "").strip(), default_cwd), "tuning": tuning,
         "payload": str(envelope.get("payload") or ""), "ts": int(envelope.get("ts") or 0),
         "target_peer_pubkey": peer_hex, "envelope": dict(envelope),
@@ -298,7 +321,12 @@ def serve_stdio(
         return 2
 
     inp, out = (sys.stdin if stdin is None else stdin), (sys.stdout if stdout is None else stdout)
-    guard, native_sessions = ReplayGuard(state_path=replay_state_path), {}
+    try:
+        guard = ReplayGuard(state_path=replay_state_path)
+    except (OSError, ValueError) as exc:
+        print(f"geminish p2p-exec: failed to load replay state: {exc}", file=sys.stderr)
+        return 2
+    native_sessions: dict[str, str] = {}
 
     def write_line(obj: dict[str, Any]) -> None:
         out.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")

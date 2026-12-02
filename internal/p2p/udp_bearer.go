@@ -38,7 +38,13 @@ func maskHeader(tag []byte, hdr []byte) {
 type udpReassembly struct {
 	total  uint16
 	chunks map[uint16][]byte
+	bytes  int
 	seenAt time.Time
+}
+
+type udpInboundFrame struct {
+	data []byte
+	src  *net.UDPAddr
 }
 
 // UDPPeerEndpoint manages direct LAN/WAN UDP communication for one pairwise
@@ -60,7 +66,7 @@ type UDPPeerEndpoint struct {
 	msgSeq        uint32
 	peerKey       string
 
-	inFrames    chan []byte
+	inFrames    chan udpInboundFrame
 	reassembly  map[uint32]*udpReassembly
 	closed      atomic.Bool
 	closeCh     chan struct{}
@@ -103,7 +109,7 @@ func NewUDPPeerEndpoint(
 		sendIntroDir:  sendIntroDir,
 		sendIntroSlot: introStart,
 		peerKey:       peerKey,
-		inFrames:      make(chan []byte, 64),
+		inFrames:      make(chan udpInboundFrame, 64),
 		reassembly:    make(map[uint32]*udpReassembly),
 		closeCh:       make(chan struct{}),
 	}
@@ -251,13 +257,38 @@ func (u *UDPPeerEndpoint) SendFrame(ctx context.Context, frame []byte) error {
 
 // RecvFrame returns the next reassembled Layer 2 frame.
 func (u *UDPPeerEndpoint) RecvFrame(ctx context.Context) ([]byte, error) {
+	data, src, err := u.recvFrameWithAddr(ctx)
+	if err != nil {
+		return nil, err
+	}
+	u.commitRemoteAddr(src)
+	return data, nil
+}
+
+// recvFrameWithAddr returns the next structurally validated frame along with
+// its sender address without updating u.remoteAddr until higher-layer
+// cryptographic authentication succeeds (#12).
+func (u *UDPPeerEndpoint) recvFrameWithAddr(ctx context.Context) ([]byte, *net.UDPAddr, error) {
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	case <-u.closeCh:
-		return nil, ErrClosed
+		return nil, nil, ErrClosed
 	case frame := <-u.inFrames:
-		return frame, nil
+		return frame.data, frame.src, nil
+	}
+}
+
+// commitRemoteAddr updates the reply destination after packet validation and
+// cryptographic authentication succeed (supporting NAT migration and sequential
+// dialers without allowing unauthenticated address poisoning) (#12).
+func (u *UDPPeerEndpoint) commitRemoteAddr(src *net.UDPAddr) {
+	if src == nil {
+		return
+	}
+	if cur := u.remoteAddr.Load(); cur == nil || !cur.IP.Equal(src.IP) || cur.Port != src.Port {
+		addrCopy := *src
+		u.remoteAddr.Store(&addrCopy)
 	}
 }
 
@@ -273,7 +304,7 @@ func (u *UDPPeerEndpoint) readLoop() {
 		}
 		// True Silent Drop: any short or unknown-tag datagram is discarded immediately
 		// with ZERO bytes returned to src (IF-4).
-		if n < udpOuterHdrSize {
+		if n <= udpOuterHdrSize {
 			u.silentDrops.Add(1)
 			continue
 		}
@@ -282,28 +313,28 @@ func (u *UDPPeerEndpoint) readLoop() {
 			continue
 		}
 
-		// Record authenticated remote address (supports NAT hole-punching, migration,
-		// and sequential dialers hitting one live responder).
-		if cur := u.remoteAddr.Load(); cur == nil || !cur.IP.Equal(src.IP) || cur.Port != src.Port {
-			addrCopy := *src
-			u.remoteAddr.Store(&addrCopy)
-		}
-
+		// Validate masked outer chunk header and payload bounds BEFORE accepting
+		// the datagram or associating src with a reply destination (#12).
 		var hdr [8]byte
 		copy(hdr[:], buf[p2pcrypto.DemuxTagSize:udpOuterHdrSize])
 		maskHeader(buf[:p2pcrypto.DemuxTagSize], hdr[:])
 		msgID := binary.BigEndian.Uint32(hdr[0:4])
 		idx := binary.BigEndian.Uint16(hdr[4:6])
 		total := binary.BigEndian.Uint16(hdr[6:8])
-		if total == 0 || total&udpAckFlag != 0 || idx >= total {
+		if total == 0 || total&udpAckFlag != 0 || idx >= total || total > 0x7fff {
 			u.silentDrops.Add(1)
 			continue
 		}
 		chunk := append([]byte(nil), buf[udpOuterHdrSize:n]...)
+		if len(chunk) > MaxWireFrameBytes {
+			u.silentDrops.Add(1)
+			continue
+		}
+		addrCopy := *src
 
 		if total == 1 {
 			select {
-			case u.inFrames <- chunk:
+			case u.inFrames <- udpInboundFrame{data: chunk, src: &addrCopy}:
 			case <-u.closeCh:
 				return
 			}
@@ -330,16 +361,26 @@ func (u *UDPPeerEndpoint) readLoop() {
 			u.reassembly[msgID] = ra
 		}
 		if ra.total == total {
+			if prev, exists := ra.chunks[idx]; exists {
+				ra.bytes -= len(prev)
+			}
+			if ra.bytes+len(chunk) > MaxWireFrameBytes {
+				delete(u.reassembly, msgID)
+				u.mu.Unlock()
+				u.silentDrops.Add(1)
+				continue
+			}
 			ra.chunks[idx] = chunk
+			ra.bytes += len(chunk)
 			if len(ra.chunks) == int(total) {
-				full := make([]byte, 0, int(total)*udpChunkPayloadSize)
+				full := make([]byte, 0, ra.bytes)
 				for i := uint16(0); i < total; i++ {
 					full = append(full, ra.chunks[i]...)
 				}
 				delete(u.reassembly, msgID)
 				u.mu.Unlock()
 				select {
-				case u.inFrames <- full:
+				case u.inFrames <- udpInboundFrame{data: full, src: &addrCopy}:
 				case <-u.closeCh:
 					return
 				}

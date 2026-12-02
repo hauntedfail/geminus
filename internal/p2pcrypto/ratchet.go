@@ -97,15 +97,20 @@ func (r *ReplayTracker) checkAndAccept(seq uint64) error {
 // periodic ML-KEM-768 re-encapsulation for post-quantum PCS.
 //
 // Post-Compromise Security (PCS) healing model:
-// A one-sided ratchet step immediately heals against compromise of symmetric
-// root/chain keys or of the sender's prior ephemeral private keys. However, if
-// an adversary compromised the receiver's live X25519 + ML-KEM-768 private keys
-// together with the root key, that adversary can still compute the shared
-// secrets for the first half-step encapsulated to those compromised public keys.
-// Full PCS recovery against full responder key compromise therefore requires
-// 1-RTT (two half-steps, one in each direction) so the compromised peer rotates
-// its own DH + ML-KEM-768 keypairs and mixes fresh uncompromised entropy into
-// the root key.
+// A one-sided outgoing ratchet step replaces only the sender's root key and
+// sending chain key, healing subsequent outbound frames (the sending direction
+// only) against compromise of prior symmetric root/chain keys or of the
+// sender's prior ephemeral private keys. The sender's receive chain is NOT
+// replaced by that step: peer frames sealed before the peer performs its own
+// ratchet step continue using the prior receive chain and remain exposed if
+// that chain was compromised. Furthermore, if an adversary compromised the
+// receiver's live X25519 + ML-KEM-768 private keys together with the root key,
+// the adversary can still compute the shared secrets for the first half-step
+// encapsulated to those compromised public keys. Full bidirectional PCS
+// recovery (and recovery against full responder DH+KEM private-key compromise)
+// therefore requires 1-RTT (two half-steps, one in each direction) so both
+// peers rotate their DH + ML-KEM-768 keypairs and replace both send and
+// receive chains.
 type Session struct {
 	mu sync.Mutex
 
@@ -121,13 +126,14 @@ type Session struct {
 	sendSeq      uint64
 	recvNextSeq  uint64
 
-	localDH      *ecdh.PrivateKey
-	localKEM     *mlkem.DecapsulationKey768
-	remoteDH     *ecdh.PublicKey
-	remoteKEM    *mlkem.EncapsulationKey768
-	needSendStep bool
-	sentInEpoch  uint64
-	kemInterval  uint64
+	localDH          *ecdh.PrivateKey
+	localKEM         *mlkem.DecapsulationKey768
+	remoteDH         *ecdh.PublicKey
+	remoteKEM        *mlkem.EncapsulationKey768
+	needSendStep     bool
+	deferredSendStep bool
+	sentInEpoch      uint64
+	kemInterval      uint64
 
 	pendingSend *pendingSendTransition
 	prevRecv    prevRecvWindow
@@ -160,12 +166,19 @@ func NewSession(keys *SessionKeys, isInitiator bool) *Session {
 	return s
 }
 
-// ForcePCSRatchet schedules an immediate DH + ML-KEM-768 ratchet half-step on
-// the next Seal. Full PCS recovery after a full responder DH+KEM private key
-// compromise requires 1-RTT (this step plus the peer's responding step).
+// ForcePCSRatchet schedules a DH + ML-KEM-768 ratchet half-step on the next
+// Seal (or defers it until any currently unconfirmed outgoing transition is
+// confirmed by the peer). A single outgoing half-step heals only the sending
+// direction against symmetric or sender-ephemeral compromise; bidirectional
+// PCS recovery (and recovery from responder DH+KEM private-key compromise)
+// requires 1-RTT (this step plus the peer's responding step).
 func (s *Session) ForcePCSRatchet() {
 	s.mu.Lock()
-	s.needSendStep = true
+	if s.pendingSend != nil {
+		s.deferredSendStep = true
+	} else {
+		s.needSendStep = true
+	}
 	s.mu.Unlock()
 }
 

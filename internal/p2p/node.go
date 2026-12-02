@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -50,7 +51,13 @@ func DialSession(
 		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
 		return nil, fmt.Errorf("%w: send msg1: %v", p2pwire.ErrFailClosed, err)
 	}
-	msg2, err := bearer.RecvFrame(ctx)
+	var msg2 []byte
+	var udpSrc *net.UDPAddr
+	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
+		msg2, udpSrc, err = udp.recvFrameWithAddr(ctx)
+	} else {
+		msg2, err = bearer.RecvFrame(ctx)
+	}
 	if err != nil {
 		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
 		return nil, fmt.Errorf("%w: recv msg2: %v", p2pwire.ErrFailClosed, err)
@@ -60,6 +67,7 @@ func DialSession(
 		return nil, err
 	}
 	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
+		udp.commitRemoteAddr(udpSrc)
 		if err := udp.ActivateSessionTags(keys.DemuxRoot, true); err != nil {
 			return nil, err
 		}
@@ -89,10 +97,15 @@ func AcceptSession(
 		return nil, p2pwire.ErrFailClosed
 	}
 	pol := p2pwire.NewPolicy(tier)
+	var msg1 []byte
+	var udpSrc *net.UDPAddr
+	var err error
 	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
 		udp.ResetHandshakeTags()
+		msg1, udpSrc, err = udp.recvFrameWithAddr(ctx)
+	} else {
+		msg1, err = bearer.RecvFrame(ctx)
 	}
-	msg1, err := bearer.RecvFrame(ctx)
 	if err != nil {
 		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
 		return nil, fmt.Errorf("%w: recv msg1: %v", p2pwire.ErrFailClosed, err)
@@ -100,6 +113,9 @@ func AcceptSession(
 	keys, remote, msg2, err := p2pcrypto.AcceptResponderHandshake(local, allowedPeers, msg1)
 	if err != nil {
 		return nil, err
+	}
+	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
+		udp.commitRemoteAddr(udpSrc)
 	}
 	if err := bearer.SendFrame(ctx, msg2); err != nil {
 		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
@@ -139,8 +155,16 @@ func (e *Endpoint) SendEncrypted(ctx context.Context, streamClass, kind uint8, p
 // RecvEncrypted reads the next authenticated Layer 2 data frame, silently discarding
 // authenticated cover ticks after verifying their AEAD tag and replay sequence.
 func (e *Endpoint) RecvEncrypted(ctx context.Context) (*p2pcrypto.DecodedFrame, error) {
+	udp, isUDP := e.Bearer.(*UDPPeerEndpoint)
 	for {
-		raw, err := e.Bearer.RecvFrame(ctx)
+		var raw []byte
+		var udpSrc *net.UDPAddr
+		var err error
+		if isUDP {
+			raw, udpSrc, err = udp.recvFrameWithAddr(ctx)
+		} else {
+			raw, err = e.Bearer.RecvFrame(ctx)
+		}
 		if err != nil {
 			_ = e.Policy.ApplyAutomatic(p2pwire.EventNetworkDrop)
 			return nil, fmt.Errorf("%w: %v", p2pwire.ErrFailClosed, err)
@@ -148,6 +172,9 @@ func (e *Endpoint) RecvEncrypted(ctx context.Context) (*p2pcrypto.DecodedFrame, 
 		dec, err := e.Session.Open(raw)
 		if err != nil {
 			return nil, err
+		}
+		if isUDP {
+			udp.commitRemoteAddr(udpSrc)
 		}
 		if dec.Kind == p2pcrypto.FrameKindCover {
 			continue

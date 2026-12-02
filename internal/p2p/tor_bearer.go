@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -35,10 +36,41 @@ type SOCKS5FrameConn struct {
 	wmu  sync.Mutex
 }
 
+// ValidateOnionTarget enforces that target is a Tor v3 "<56-base32>.onion:<port>"
+// endpoint so Tier 2 SOCKS5 sessions never route clearnet hosts through a Tor exit (#22).
+func ValidateOnionTarget(target string) error {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(target))
+	if err != nil || host == "" || len(host) > 255 {
+		return ErrSOCKS5Target
+	}
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil || portNum <= 0 || portNum > 65535 {
+		return ErrSOCKS5Target
+	}
+	lower := strings.ToLower(host)
+	if !strings.HasSuffix(lower, ".onion") {
+		return fmt.Errorf("%w: Tier 2 requires a .onion destination, got %q", ErrSOCKS5Target, host)
+	}
+	label := strings.TrimSuffix(lower, ".onion")
+	if len(label) != 56 {
+		return fmt.Errorf("%w: Tor v3 .onion host must have a 56-char base32 address, got %d", ErrSOCKS5Target, len(label))
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7')) {
+			return fmt.Errorf("%w: invalid base32 character in .onion host", ErrSOCKS5Target)
+		}
+	}
+	return nil
+}
+
 // DialSOCKS5 connects through proxyAddr (e.g., 127.0.0.1:9050) to targetHostPort
 // (e.g., <56-char>.onion:443) without touching the host DNS resolver.
 func DialSOCKS5(ctx context.Context, proxyAddr, targetHostPort string) (*SOCKS5FrameConn, error) {
-	host, portStr, err := net.SplitHostPort(targetHostPort)
+	if err := ValidateOnionTarget(targetHostPort); err != nil {
+		return nil, err
+	}
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(targetHostPort))
 	if err != nil || host == "" || len(host) > 255 {
 		return nil, ErrSOCKS5Target
 	}

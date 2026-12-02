@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -57,14 +58,16 @@ func TestCompiledGeminisedDirectUDPAndTwoHopRelay(t *testing.T) {
 		t.Fatalf("keygen peer: %v\n%s", err, out)
 	}
 
-	// Verify 0600 permissions on all generated private key files (IF-8).
-	for _, p := range []string{ownerKey, clientKey, peerKey} {
-		info, err := os.Stat(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm() != 0o600 {
-			t.Fatalf("key %s mode = %o, want 0600", p, info.Mode().Perm())
+	// Verify 0600 permissions on all generated private key files on POSIX (IF-8 / #07).
+	if runtime.GOOS != "windows" {
+		for _, p := range []string{ownerKey, clientKey, peerKey} {
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0o600 {
+				t.Fatalf("key %s mode = %o, want 0600", p, info.Mode().Perm())
+			}
 		}
 	}
 
@@ -329,8 +332,80 @@ func TestCompiledGeminisedBridgeCmdAndTier2Guardrails(t *testing.T) {
 		t.Fatalf("bridge node exited with error: %v (stderr: %s)", err, nodeStderr.String())
 	}
 
-	// Also verify cli.py p2p-exec is directly executable via --bridge-cmd auto-flag wiring.
+	// #28: Exercise automatic --local-peer-pub, --owner-pub, and --replay-state
+	// injection end-to-end through compiled `geminised node --bridge-cmd` invoking
+	// the real `plugin/geminish/cli.py p2p-exec` WITHOUT manually supplying key flags.
 	cliPy := filepath.Join(repoRoot, "plugin", "geminish", "cli.py")
+	if runtime.GOOS != "windows" {
+		fakeBinDir := filepath.Join(tmp, "fake-bin")
+		if err := os.MkdirAll(fakeBinDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		stubHermes := filepath.Join(fakeBinDir, "hermes")
+		stubScript := "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then\n  echo 'usage: hermes-stub'\n  exit 0\nfi\necho 'AUTO_WIRED_P2P_EXEC_OK'\n"
+		if err := os.WriteFile(stubHermes, []byte(stubScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		autoStoreDir := filepath.Join(tmp, "auto-wire-store")
+		autoCmdStr := "python3 " + cliPy + " p2p-exec"
+		autoNode := exec.Command(bin, "node",
+			"--identity", peerKey,
+			"--peer-pub", clientPub,
+			"--owner-pub", ownerPub,
+			"--udp-listen", "127.0.0.1:0",
+			"--store-dir", autoStoreDir,
+			"--bridge-cmd", autoCmdStr,
+		)
+		autoNode.Env = append(
+			os.Environ(),
+			"SHELL=/usr/bin/false",
+			"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		)
+		autoStdout, err := autoNode.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var autoStderr strings.Builder
+		autoNode.Stderr = &autoStderr
+		if err := autoNode.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = autoNode.Process.Kill(); _ = autoNode.Wait() }()
+
+		autoReady, err := bufio.NewReader(autoStdout).ReadString('\n')
+		if err != nil {
+			t.Fatalf("#28: read auto-wired node READY: %v (stderr: %s)", err, autoStderr.String())
+		}
+		autoFields := strings.Fields(autoReady)
+		if len(autoFields) != 3 || autoFields[0] != "READY" || autoFields[1] != "UDP" {
+			t.Fatalf("#28: unexpected auto-wired node READY line: %q", autoReady)
+		}
+		autoDialOut, err := exec.Command(bin, "dial",
+			"--identity", clientKey,
+			"--peer-pub", peerPub,
+			"--owner-key", ownerKey,
+			"--udp", autoFields[2],
+			"--session", "auto-wire-e2e",
+			"--prompt", "VERIFY_AUTO_FLAG_INJECTION",
+			"--timeout", "15s",
+		).CombinedOutput()
+		if err != nil {
+			t.Fatalf("#28: geminised dial against auto-wired p2p-exec node failed: %v\noutput=%s\nnodeStderr=%s", err, autoDialOut, autoStderr.String())
+		}
+		if !strings.Contains(string(autoDialOut), "AUTO_WIRED_P2P_EXEC_OK") {
+			t.Fatalf("#28: expected AUTO_WIRED_P2P_EXEC_OK from auto-wired p2p-exec node, got %q", string(autoDialOut))
+		}
+		if err := autoNode.Wait(); err != nil {
+			t.Fatalf("#28: auto-wired bridge node exited with error: %v (stderr: %s)", err, autoStderr.String())
+		}
+		// Verify #19 auto-wired --replay-state file was populated in --store-dir.
+		replayRaw, err := os.ReadFile(filepath.Join(autoStoreDir, "bridge-replay.jsonl"))
+		if err != nil || len(strings.TrimSpace(string(replayRaw))) == 0 {
+			t.Fatalf("#19/#28: expected populated bridge-replay.jsonl in storeDir, err=%v content=%q", err, string(replayRaw))
+		}
+	}
+
+	// Direct fail-closed verification smoke check on cli.py p2p-exec.
 	cliCheck := exec.Command("python3", cliPy, "p2p-exec", "--local-peer-pub", peerPubHex, "--owner-pub", ownerPub)
 	cliCheck.Stdin = strings.NewReader("{}\n")
 	cliOut, err := cliCheck.CombinedOutput()

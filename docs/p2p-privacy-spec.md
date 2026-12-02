@@ -2,7 +2,7 @@
 
 Status: Implemented on `feat/p2p-privacy-v1` (zero third-party Go dependencies, zero CGo)
 Contract: [docs/p2p-certification-contract.md](p2p-certification-contract.md)
-Audit Baseline: [VERDICT.md](../verification/pcert/c386cc21efe8d1304c1440fc99a103e71107a9e7/VERDICT.md)
+Audit Baseline: [VERDICT.md](../verification/pcert/97d30f02f79bd268bf47491f8ec4e5c21dcb2103/VERDICT.md) (Round 3: Tier 1 CERTIFIED, Tier 2 CERTIFIED)
 
 ## 1. Overview
 
@@ -50,13 +50,13 @@ Layer 1: internal/p2p (Pluggable Outer Bearers — Zero Static IDs / Zero Group 
 7. **Target-bound owner authority & IF-7 verification scope (IF-7)**:
    - **Runtime enforcement**: Both Go (`internal/p2pwire`) and Python (`plugin/geminish/p2p_wire.py` + `plugin/geminish/p2p_bridge.py`) enforce canonical Ed25519 owner signature verification bound to `target_peer_pubkey`, rejecting cross-peer prompt redirection; `p2p_bridge.py` also enforces bounded `(target_peer, session_id, turn_nonce)` replay rejection.
    - **Formal verification scope**: ProVerif models (`verification/pcert/proverif/01_handshake_auth_and_nonredirect.pv`) verify the symbolic target-binding discipline (`not event(PeerAAcceptedPromptForB)`) under a Dolev-Yao adversary and ideal cryptographic primitives (uninterpreted AEAD, HKDF, DH, IND-CCA2 ML-KEM, and Ed25519 constructors). The proof establishes the modeled target-binding protocol discipline rather than a mechanical extraction from Go or Python source code.
-8. **At-rest hygiene on Unix and Windows (IF-8)**: Private key files and encrypted `LocalStore` directories/files enforce `0700`/`0600` permissions on Unix and refuse permissive modes on load. On Windows (`internal/p2pcrypto/identity_windows.go`), private keys are protected and verified via native Windows ACLs (`SetNamedSecurityInfoW` / `GetNamedSecurityInfoW`) using a protected owner-only DACL that strips inherited ACEs and ensures only the current user SID holds access, rather than relying on Go's `os.Chmod(0600)`.
+8. **At-rest hygiene on Unix and Windows (IF-8)**: Private key files (`peer.key` and `owner.key`) and encrypted `LocalStore` directories/files enforce handle-based permission and owner checks (`ReadPrivateFileChecked` / `WritePrivateFileAtomic`). On Unix, the open file handle is verified via `f.Stat()` for regular file type, `0600` mode (`mode & 0o077 == 0`), and owner UID matching `os.Geteuid()`. On Windows (`internal/p2pcrypto/identity_windows.go`), staging files are created directly with a protected owner-only security descriptor (`O:<ownerSID>D:P(A;;GA;;;<ownerSID>)`) via `CreateFileW`, and loaded handles are verified via `GetSecurityInfo(f.Fd(), ...)` to reject any non-owner allow ACE or unprotected DACL.
 
 ## 3. CLI, Interactive TUI & Python Bridge Integration
 
 ### 3.1 Interactive TUI Mode (`geminus --p2p`)
 
-`geminus --p2p` starts `internal/chat` in opt-in P2P Privacy mode without connecting to Honcho or Mozilla Push. It dials the configured peer over Tier 1 (direct UDP, 1-hop WSS relay, or 2-hop blind relay) or Tier 2 (Tor v3 SOCKS5 `.onion`), signs each turn with the local owner Ed25519 key bound to the remote peer's `target_peer_pubkey`, and renders coalesced peer-signed output deltas directly inside the interactive prompt-box TUI.
+`geminus --p2p` starts `internal/chat` in opt-in P2P Privacy mode without connecting to Honcho or Mozilla Push. It dials the configured peer over Tier 1 (direct UDP, 1-hop WSS relay, or 2-hop blind relay) or Tier 2 (Tor v3 SOCKS5 `.onion` validated as a 56-char base32 `.onion:<port>` destination), signs each turn with the local owner Ed25519 key bound to the remote peer's `target_peer_pubkey`, and renders coalesced peer-signed output deltas directly inside the interactive prompt-box TUI.
 
 ### 3.2 Standalone Daemon & Subcommand CLI (`geminus p2p` / `geminised`)
 
@@ -65,21 +65,21 @@ Both `geminus p2p ...` and standalone `geminised ...` expose the same pure-Go CL
 - `geminus p2p keygen --out <peer.key> --pub <peer.pub.json>`
 - `geminus p2p owner-keygen --out <owner.key>`
 - `geminus p2p relay --listen <addr> [--tls-cert ... --tls-key ...] [--allow-hop-forward] [--hop-allowlist <hosts>]`
-- `geminus p2p node --identity <peer.key> --peer-pub <client.pub.json> --owner-pub <hex> [--tier 1|2] (--udp-listen <addr> | --tcp-listen <loopback:port> | --relay <url> --slot-in <hex> --slot-out <hex>) [--store-dir <dir>] [--cover] [--bridge-cmd <cmd> | --exec <cmd>]`
-- `geminus p2p dial --identity <client.key> --peer-pub <peer.pub.json> --owner-key <owner.key> (--udp <addr> | --relay <url> | --hop1 <url> --hop2 <url> | --tor-socks5 <addr> --onion <host:port>) --prompt <text>`
+- `geminus p2p node --identity <peer.key> --peer-pub <client.pub.json> --owner-pub <hex> [--tier 1|2] (--udp-listen <addr> | --tcp-listen <loopback:port> | --relay <url> --slot-in <hex> --slot-out <hex>) [--store-dir <dir>] [--cover] [--serve] [--conn-timeout <dur>] [--bridge-cmd <cmd> | --exec <cmd>]`
+- `geminus p2p dial --identity <client.key> --peer-pub <peer.pub.json> --owner-key <owner.key> (--udp <addr> | --relay <url> | --hop1 <url> --hop2 <url> | --tor-socks5 <addr> --onion <v3-onion:port>) --prompt <text>`
 
-### 3.3 Fail-Closed Python Harness Bridge (`plugin/geminish/p2p_bridge.py`)
+### 3.3 Fail-Closed Python Agent Runtime Bridge (`plugin/geminish/p2p_bridge.py`)
 
-To execute real local agent harnesses (`hermes`, `claude`, `codex`, etc.) on the remote peer without Honcho, `geminised node --bridge-cmd` spawns the fail-closed stdio worker `plugin/geminish/cli.py p2p-exec` (backed by `plugin/geminish/p2p_bridge.py`):
+To execute real local agent runtimes (`hermes`, `claude`, `codex`, etc.) on the remote peer without Honcho, `geminised node --bridge-cmd` spawns the fail-closed stdio worker `plugin/geminish/cli.py p2p-exec` (backed by `plugin/geminish/p2p_bridge.py`):
 
 - Command: `python3 plugin/geminish/cli.py p2p-exec --local-peer-pub <hex> --owner-pub <hex> [--cwd <dir>] [--replay-state <path>] [--timeout <sec>]`
-- Wire protocol: `geminised` writes one signed JSON `PromptEnvelope` per stdin line; `p2p_bridge.py` independently re-verifies the canonical Ed25519 signature and `target_peer_pubkey` via `p2p_wire.verify_prompt_for_target`, validates tuning fields, enforces `(target_peer, session_id, turn_nonce)` replay rejection, dispatches to the local harness, and streams JSONL `delta` and final `output` objects back on stdout.
-- Isolation: `p2p_bridge.py` contains zero Honcho, central relay, or third-party push imports or network calls (IF-5 / IF-7 / IF-9).
+- Wire protocol: `geminised` writes one signed JSON `PromptEnvelope` per stdin line; `p2p_bridge.py` independently re-verifies the canonical Ed25519 signature and `target_peer_pubkey` via `p2p_wire.verify_prompt_for_target`, rejects unsupported `tuning.mode` combinations for the selected runtime before execution, enforces fail-closed `(target_peer, session_id, turn_nonce)` replay rejection (persisted across worker restarts in both Go and Python), dispatches to the local agent runtime, and streams JSONL `delta` and final `output` objects back on stdout.
+- Isolation: `cli.py p2p-exec` fast-paths directly into `p2p_bridge.py` with zero Honcho, central relay, OTA, or third-party push imports or network calls (IF-5 / IF-7 / IF-9).
 
 ## 4. Certification Status & Known Boundaries
 
-See the independent Gate 4 Round 2 audit record in [VERDICT.md](../verification/pcert/c386cc21efe8d1304c1440fc99a103e71107a9e7/VERDICT.md) (audited against commit `c386cc2`):
+See the independent Gate 4 Round 3 audit record in [VERDICT.md](../verification/pcert/97d30f02f79bd268bf47491f8ec4e5c21dcb2103/VERDICT.md) (audited against signed commit `97d30f0`, followed by post-Round-3 hardening commits verified against Stage 4 `--live-tor require` including external-interface DNS monitoring):
 
-- **Tier 1 (`P-CERT-Core`)**: Certified (`PASS`) on loopback empirical lab, ProVerif 2.05, and Lean 4. Does not claim IP anonymity against A6 (Global Passive Adversary) or against a direct UDP peer.
-- **Tier 2 (`P-CERT-Anon`)**: Round 2 issued `CONDITIONAL` due to (a) Advisory A1 (`--tier 2` previously accepted `--udp-listen` and non-loopback `--tcp-listen`), addressed by the CLI guardrails above, and (b) Stage 4 testing over a loopback RFC 1928 SOCKS5 proxy rather than a live public Tor v3 circuit (`tor` `HiddenServicePort` + public consensus relays). Unconditional Tier 2 certification remains gated on a live public Tor v3 circuit audit capture.
-- **Formal model boundaries**: ProVerif and Lean 4 models prove symbolic/mathematical invariants under ideal cryptographic assumptions and are correlated with the Go/Python implementation via code audit and adversarial test suites rather than automated AST extraction.
+- **Tier 1 (`P-CERT-Core`)**: **CERTIFIED (`PASS`)** on ProVerif 2.05, Lean 4 (`0 sorry`), race-enabled Go/Python adversarial test suites, and Stage 4 live PCAP forensics. Does not claim IP anonymity against A6 (Global Passive Adversary) or against a direct UDP peer.
+- **Tier 2 (`P-CERT-Anon`)**: **CERTIFIED (`PASS`)** with strict `--tier 2` CLI guardrails (`--udp-listen` rejected, literal loopback `--tcp-listen` enforced before and after `net.Listen`, strict 56-char Tor v3 `.onion:<port>` destination validation) and real public Tor v3 Onion Service circuit capture (`Tor 0.4.9.17`, `0` DNS queries on both loopback and default-route external interface, `0` forbidden wire strings, `100%` L2 bucket alignment). Does not claim anonymity against A6 (Global Passive Adversary).
+- **Formal model & platform boundaries**: ProVerif and Lean 4 models prove symbolic/mathematical invariants under ideal cryptographic assumptions and are correlated with the Go/Python implementation via code audit and adversarial test suites rather than automated AST extraction. Windows creation-time DACL enforcement (`identity_windows.go`) is audited statically and cross-compiled (`GOOS=windows GOARCH=amd64`, including `identity_windows_test.go`), pending live Windows kernel test execution.

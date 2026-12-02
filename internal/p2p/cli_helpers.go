@@ -31,24 +31,45 @@ func IsLoopbackHost(host string) bool {
 	return h == "127.0.0.1" || h == "::1" || strings.EqualFold(h, "localhost")
 }
 
+func resolvePathForCollision(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	if realP, err := filepath.EvalSymlinks(abs); err == nil {
+		return realP, nil
+	}
+	// Resolve dangling symlinks so a symlink pointing to a not-yet-created file
+	// is still detected as colliding with that target (#15).
+	if info, err := os.Lstat(abs); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		if target, rerr := os.Readlink(abs); rerr == nil {
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(abs), target)
+			}
+			target = filepath.Clean(target)
+			if realT, eerr := filepath.EvalSymlinks(target); eerr == nil {
+				return realT, nil
+			}
+			if dirT, eerr := filepath.EvalSymlinks(filepath.Dir(target)); eerr == nil {
+				return filepath.Join(dirT, filepath.Base(target)), nil
+			}
+			return target, nil
+		}
+	}
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return filepath.Join(dir, filepath.Base(abs)), nil
+	}
+	return abs, nil
+}
+
 func sameFilePath(a, b string) (bool, error) {
-	absA, err := filepath.Abs(a)
+	absA, err := resolvePathForCollision(a)
 	if err != nil {
 		return false, err
 	}
-	absB, err := filepath.Abs(b)
+	absB, err := resolvePathForCollision(b)
 	if err != nil {
 		return false, err
-	}
-	if realA, err := filepath.EvalSymlinks(absA); err == nil {
-		absA = realA
-	} else if dirA, err := filepath.EvalSymlinks(filepath.Dir(absA)); err == nil {
-		absA = filepath.Join(dirA, filepath.Base(absA))
-	}
-	if realB, err := filepath.EvalSymlinks(absB); err == nil {
-		absB = realB
-	} else if dirB, err := filepath.EvalSymlinks(filepath.Dir(absB)); err == nil {
-		absB = filepath.Join(dirB, filepath.Base(absB))
 	}
 	if absA == absB {
 		return true, nil
@@ -64,41 +85,11 @@ func sameFilePath(a, b string) (bool, error) {
 	return false, nil
 }
 
-// writePrivateFileAtomic writes secret material to an exclusive 0600 temp file
-// in the destination directory and installs it atomically via os.Rename (#21).
+// writePrivateFileAtomic delegates to p2pcrypto.WritePrivateFileAtomic so owner
+// seeds receive handle-based 0600 protection on Unix and a creation-time
+// protected owner-only DACL on Windows (#16).
 func writePrivateFileAtomic(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, p2pcrypto.IdentityDirMode); err != nil {
-		return fmt.Errorf("create private key dir: %w", err)
-	}
-	f, err := os.CreateTemp(dir, ".p2p-owner-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create private temp file: %w", err)
-	}
-	tmp := f.Name()
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = os.Remove(tmp)
-		}
-	}()
-	if err := f.Chmod(p2pcrypto.IdentityFileMode); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("chmod private temp file: %w", err)
-	}
-	_, writeErr := f.Write(data)
-	closeErr := f.Close()
-	if writeErr != nil {
-		return fmt.Errorf("write private temp file: %w", writeErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("close private temp file: %w", closeErr)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("install private key file: %w", err)
-	}
-	renamed = true
-	return nil
+	return p2pcrypto.WritePrivateFileAtomic(path, data)
 }
 
 // LoadPeerPublic reads and validates a pinned PeerPublic JSON bundle.
@@ -117,16 +108,11 @@ func LoadPeerPublic(path string) (p2pcrypto.PeerPublic, error) {
 	return pub, nil
 }
 
-// LoadOwnerPrivateKey loads a 0600 hex-encoded Ed25519 owner seed file.
+// LoadOwnerPrivateKey loads an owner-only hex-encoded Ed25519 owner seed file
+// through p2pcrypto.ReadPrivateFileChecked (Unix uid+0600 and Windows owner-only
+// DACL checked on the open file handle) (#16).
 func LoadOwnerPrivateKey(path string) (ed25519.PrivateKey, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		return nil, p2pcrypto.ErrInsecureFileMode
-	}
-	seedRaw, err := os.ReadFile(path)
+	seedRaw, err := p2pcrypto.ReadPrivateFileChecked(path)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +150,33 @@ func OpenDerivedLocalStore(dir string, localID *p2pcrypto.PeerIdentity) (*p2pwir
 	return p2pwire.OpenLocalStore(dir, storeKey)
 }
 
-func validateNodeTierAndBearer(tierNum int, udpListen, tcpListen, relayURL string) (p2pwire.TransportMode, error) {
+func normalizeTier2TCPListen(tcpListen string) (string, error) {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(tcpListen))
+	if err != nil || host == "" || port == "" {
+		return "", fmt.Errorf("--tier 2 requires literal loopback --tcp-listen host (127.0.0.1 or ::1), got %q", tcpListen)
+	}
+	h := strings.TrimSpace(host)
+	// Normalize localhost to literal 127.0.0.1 so net.Listen never depends on
+	// local /etc/hosts or DNS name resolution (#11).
+	if strings.EqualFold(h, "localhost") {
+		return net.JoinHostPort("127.0.0.1", port), nil
+	}
+	ip := net.ParseIP(h)
+	if ip == nil || !ip.IsLoopback() {
+		return "", fmt.Errorf("--tier 2 requires literal loopback --tcp-listen host (127.0.0.1 or ::1), got %q", tcpListen)
+	}
+	return net.JoinHostPort(ip.String(), port), nil
+}
+
+func verifyLoopbackListener(ln net.Listener) error {
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok || tcpAddr.IP == nil || !tcpAddr.IP.IsLoopback() {
+		return fmt.Errorf("--tier 2 bound non-loopback address %q", ln.Addr().String())
+	}
+	return nil
+}
+
+func validateNodeTierAndBearer(tierNum int, udpListen, tcpListen, relayURL string) (p2pwire.TransportMode, string, error) {
 	var tier p2pwire.TransportMode
 	switch tierNum {
 	case 1:
@@ -172,7 +184,7 @@ func validateNodeTierAndBearer(tierNum int, udpListen, tcpListen, relayURL strin
 	case 2:
 		tier = p2pwire.ModeP2PPrivacyTier2
 	default:
-		return 0, fmt.Errorf("invalid --tier %d: must be 1 or 2", tierNum)
+		return 0, "", fmt.Errorf("invalid --tier %d: must be 1 or 2", tierNum)
 	}
 
 	selected := 0
@@ -186,25 +198,111 @@ func validateNodeTierAndBearer(tierNum int, udpListen, tcpListen, relayURL strin
 		selected++
 	}
 	if selected == 0 {
-		return 0, errors.New("specify --udp-listen, --tcp-listen, or --relay")
+		return 0, "", errors.New("specify --udp-listen, --tcp-listen, or --relay")
 	}
 	if selected > 1 {
-		return 0, errors.New("specify only one of --udp-listen, --tcp-listen, or --relay")
+		return 0, "", errors.New("specify only one of --udp-listen, --tcp-listen, or --relay")
 	}
 
+	normalizedTCP := tcpListen
 	if tier == p2pwire.ModeP2PPrivacyTier2 {
 		if udpListen != "" {
-			return 0, errors.New("--tier 2 forbids --udp-listen (direct UDP exposes peer IP; use loopback --tcp-listen behind a Tor v3 onion service)")
+			return 0, "", errors.New("--tier 2 forbids --udp-listen (direct UDP exposes peer IP; use loopback --tcp-listen behind a Tor v3 onion service)")
 		}
 		if relayURL != "" {
-			return 0, errors.New("--tier 2 forbids direct --relay (use loopback --tcp-listen behind a Tor v3 onion service)")
+			return 0, "", errors.New("--tier 2 forbids direct --relay (use loopback --tcp-listen behind a Tor v3 onion service)")
 		}
-		host, _, err := net.SplitHostPort(tcpListen)
-		if err != nil || !IsLoopbackHost(host) {
-			return 0, fmt.Errorf("--tier 2 requires loopback --tcp-listen host (127.0.0.1, ::1, or localhost), got %q", tcpListen)
+		var err error
+		normalizedTCP, err = normalizeTier2TCPListen(tcpListen)
+		if err != nil {
+			return 0, "", err
 		}
 	}
-	return tier, nil
+	return tier, normalizedTCP, nil
+}
+
+func validateDialBearerFlags(udpAddr, relayURL, hop1URL, hop2URL, torProxy, onionAddr string) (string, error) {
+	hasUDP := udpAddr != ""
+	hasRelay1 := relayURL != ""
+	hasRelay2 := hop1URL != "" || hop2URL != ""
+	hasTor := torProxy != "" || onionAddr != ""
+
+	if hasRelay2 && (hop1URL == "" || hop2URL == "") {
+		return "", errors.New("--hop1 and --hop2 must both be set for 2-hop relay")
+	}
+	if hasTor && (torProxy == "" || onionAddr == "") {
+		return "", errors.New("--tor-socks5 and --onion must both be set for Tier 2 Tor mode")
+	}
+
+	selected := 0
+	kind := ""
+	if hasUDP {
+		selected++
+		kind = "udp"
+	}
+	if hasRelay1 {
+		selected++
+		kind = "relay1"
+	}
+	if hasRelay2 {
+		selected++
+		kind = "relay2"
+	}
+	if hasTor {
+		selected++
+		kind = "tor"
+	}
+	if selected == 0 {
+		return "", errors.New("specify --udp, --relay, --hop1/--hop2, or --tor-socks5/--onion")
+	}
+	if selected > 1 {
+		return "", errors.New("conflicting bearer flags: specify only one of --udp, --relay, --hop1/--hop2, or --tor-socks5/--onion")
+	}
+	if kind == "tor" {
+		if err := ValidateOnionTarget(onionAddr); err != nil {
+			return "", fmt.Errorf("invalid --onion: %w", err)
+		}
+	}
+	return kind, nil
+}
+
+func stagePublicBundleTemp(pubPath string, pubJSON []byte) (string, error) {
+	if info, err := os.Lstat(pubPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("--pub must not be a symlink")
+		}
+		if info.IsDir() {
+			return "", errors.New("--pub must not be a directory")
+		}
+	}
+	f, err := os.CreateTemp(filepath.Dir(pubPath), ".p2p-pub-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("stage --pub file: %w", err)
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(0o644); err != nil {
+			cleanup()
+			return "", fmt.Errorf("chmod staged --pub file: %w", err)
+		}
+	}
+	if _, err := f.Write(pubJSON); err != nil {
+		cleanup()
+		return "", fmt.Errorf("write staged --pub file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return "", fmt.Errorf("sync staged --pub file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("close staged --pub file: %w", err)
+	}
+	return tmp, nil
 }
 
 func runCLIKeygen(args []string, stdout io.Writer) error {
@@ -218,6 +316,14 @@ func runCLIKeygen(args []string, stdout io.Writer) error {
 		return errors.New("--out is required")
 	}
 	if *pubPath != "" {
+		if info, err := os.Lstat(*pubPath); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return errors.New("--pub must not be a symlink")
+			}
+			if info.IsDir() {
+				return errors.New("--pub must not be a directory")
+			}
+		}
 		same, err := sameFilePath(*outPath, *pubPath)
 		if err != nil {
 			return err
@@ -230,17 +336,38 @@ func runCLIKeygen(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := p2pcrypto.SaveIdentity(*outPath, id); err != nil {
-		return err
-	}
 	pubJSON, err := json.MarshalIndent(id.Public(), "", "  ")
 	if err != nil {
 		return err
 	}
+
+	// Stage --pub in its target directory BEFORE replacing --out so a bad --pub
+	// path or symlink can never corrupt or orphan the private identity (#10, #15).
+	var pubTmp string
+	pubRenamed := false
 	if *pubPath != "" {
-		if err := os.WriteFile(*pubPath, pubJSON, 0o644); err != nil {
+		pubTmp, err = stagePublicBundleTemp(*pubPath, pubJSON)
+		if err != nil {
 			return err
 		}
+		defer func() {
+			if !pubRenamed && pubTmp != "" {
+				_ = os.Remove(pubTmp)
+			}
+		}()
+	}
+
+	if err := p2pcrypto.SaveIdentity(*outPath, id); err != nil {
+		return err
+	}
+	if *pubPath != "" {
+		if info, err := os.Lstat(*pubPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("--pub must not be a symlink")
+		}
+		if err := os.Rename(pubTmp, *pubPath); err != nil {
+			return fmt.Errorf("install --pub file: %w", err)
+		}
+		pubRenamed = true
 	}
 	fmt.Fprintf(stdout, "%s\n", hex.EncodeToString(id.SignPub))
 	return nil

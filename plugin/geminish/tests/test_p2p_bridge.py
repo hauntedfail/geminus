@@ -337,6 +337,207 @@ class TestP2PBridge(unittest.TestCase):
         out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(out.stdout.strip()), [])
 
+    def test_unreadable_replay_state_fails_closed_zero_execution(self) -> None:
+        owner_pub = self.vec["owner_pub"]
+        peer_b_pub = self.vec["peer_b_pub"]
+        env = dict(self.vec["envelope"])
+
+        with tempfile.TemporaryDirectory() as td:
+            state_file = Path(td) / "replay.jsonl"
+            g1 = p2p_bridge.ReplayGuard(state_path=state_file)
+            r1 = p2p_bridge.verify_and_execute_prompt(env, peer_b_pub, [owner_pub], runner=lambda _r: "ok", replay_guard=g1)
+            self.assertTrue(r1["ok"])
+
+            os.chmod(state_file, 0o000)
+            try:
+                if os.geteuid() != 0:
+                    with self.assertRaises(OSError):
+                        p2p_bridge.ReplayGuard(state_path=state_file)
+
+                    calls = 0
+
+                    def forbidden_runner(_r: dict) -> str:
+                        nonlocal calls
+                        calls += 1
+                        return "MUST NOT RUN"
+
+                    stdout_buf = io.StringIO()
+                    stderr_buf = io.StringIO()
+                    with mock.patch("sys.stderr", stderr_buf):
+                        rc = p2p_bridge.serve_stdio(
+                            peer_b_pub,
+                            [owner_pub],
+                            stdin=io.StringIO(json.dumps(env) + "\n"),
+                            stdout=stdout_buf,
+                            runner=forbidden_runner,
+                            replay_state_path=state_file,
+                        )
+                    self.assertNotEqual(rc, 0)
+                    self.assertEqual(calls, 0)
+                    self.assertEqual(stdout_buf.getvalue(), "")
+                    self.assertIn("failed to load replay state", stderr_buf.getvalue())
+            finally:
+                os.chmod(state_file, 0o600)
+
+            # Corrupt replay state JSON must also fail closed with zero execution.
+            corrupt_file = Path(td) / "corrupt.jsonl"
+            corrupt_file.write_text("{broken-json\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                p2p_bridge.ReplayGuard(state_path=corrupt_file)
+            calls_corrupt = 0
+            stdout_corrupt = io.StringIO()
+            stderr_corrupt = io.StringIO()
+            with mock.patch("sys.stderr", stderr_corrupt):
+                rc_corrupt = p2p_bridge.serve_stdio(
+                    peer_b_pub,
+                    [owner_pub],
+                    stdin=io.StringIO(json.dumps(env) + "\n"),
+                    stdout=stdout_corrupt,
+                    runner=lambda _r: (_ for _ in ()).throw(AssertionError("runner must not run")),
+                    replay_state_path=corrupt_file,
+                )
+            self.assertNotEqual(rc_corrupt, 0)
+            self.assertEqual(calls_corrupt, 0)
+            self.assertEqual(stdout_corrupt.getvalue(), "")
+            self.assertIn("failed to load replay state", stderr_corrupt.getvalue())
+
+    def test_unsupported_runtime_mode_rejected_before_prelude_and_supported_succeeds(self) -> None:
+        owner_pub = bytes.fromhex(self.vec["owner_pub"])
+        peer_b_pub = bytes.fromhex(self.vec["peer_b_pub"])
+        base_env = dict(self.vec["envelope"])
+
+        with tempfile.TemporaryDirectory() as td:
+            hermes_h = bridge.Harness(
+                "hermes", "Hermes Agent", "hermes",
+                inline=(("model", "/model {}", ""), ("effort", "/reasoning {}", "/reasoning reset")),
+            )
+            claude_h = bridge.Harness("claude", "Claude Code", "claude", model=("--model", "{}"), effort=("--effort", "{}"))
+            codex_h = bridge.Harness("codex", "Codex", "codex", output="codex", model=("-m", "{}"))
+
+            bridge_calls: list[tuple] = []
+            runner_calls = 0
+
+            def fake_run_prompt(harness, binary, sid, native, prompt, *, cwd, emit, extra_args=(), timeout=0, tune=(), on_event=None, stream_json=False):
+                bridge_calls.append((harness.id, prompt, extra_args, tune))
+                if not prompt.startswith("/"):
+                    emit(f"ok:{harness.id}")
+                return bridge.Result(True, native=sid)
+
+            def counting_runner(_req: dict) -> str:
+                nonlocal runner_calls
+                runner_calls += 1
+                return "ran"
+
+            with (
+                mock.patch.object(p2p_bridge, "verify_prompt_for_target", return_value=(True, "")),
+                mock.patch.object(p2p_bridge, "_resolve_cwd", return_value=td),
+                mock.patch.object(
+                    bridge,
+                    "available",
+                    return_value=[
+                        (hermes_h, "/usr/local/bin/hermes"),
+                        (claude_h, "/usr/local/bin/claude"),
+                        (codex_h, "/usr/local/bin/codex"),
+                    ],
+                ),
+                mock.patch.object(bridge, "discover_hermes_models", side_effect=AssertionError("must not run on rejected mode")),
+                mock.patch.object(bridge, "run_prompt", side_effect=fake_run_prompt),
+                mock.patch.object(bridge, "shell_env", return_value={"PATH": "/usr/local/bin"}),
+                mock.patch("geminish.stream_decode.probe_stream_json", return_value=False),
+            ):
+                # 1. Explicit runtime="hermes" + mode="read-only" rejected before preludes or prompt.
+                hermes_ro = dict(base_env, turn_nonce="nonce-hermes-ro-1", runtime="hermes", tuning={"model": "m1", "effort": "high", "mode": "read-only"})
+                res_ro_bridge = p2p_bridge.verify_and_execute_prompt(
+                    hermes_ro, peer_b_pub, [owner_pub], default_cwd=td, replay_guard=p2p_bridge.ReplayGuard(),
+                )
+                self.assertFalse(res_ro_bridge["ok"])
+                self.assertIn("does not support tuning.mode='read-only'", res_ro_bridge["error"])
+                self.assertEqual(bridge_calls, [])
+
+                # 2. Explicit runtime="hermes" + mode="read-only" rejected with zero injected runner execution.
+                res_ro_runner = p2p_bridge.verify_and_execute_prompt(
+                    hermes_ro, peer_b_pub, [owner_pub], runner=counting_runner, replay_guard=p2p_bridge.ReplayGuard(),
+                )
+                self.assertFalse(res_ro_runner["ok"])
+                self.assertIn("does not support tuning.mode='read-only'", res_ro_runner["error"])
+                self.assertEqual(runner_calls, 0)
+
+                # 3. Default runtime (empty string resolving to hermes) + mode="read-only" rejected before preludes.
+                default_ro = dict(base_env, turn_nonce="nonce-default-ro-1", runtime="", tuning={"model": "m1", "effort": "high", "mode": "read-only"})
+                res_default_ro = p2p_bridge.verify_and_execute_prompt(
+                    default_ro, peer_b_pub, [owner_pub], default_cwd=td, replay_guard=p2p_bridge.ReplayGuard(),
+                )
+                self.assertFalse(res_default_ro["ok"])
+                self.assertIn("does not support tuning.mode='read-only'", res_default_ro["error"])
+                self.assertEqual(bridge_calls, [])
+
+                # 4. Codex + unsupported mode="manual" rejected.
+                codex_manual = dict(base_env, turn_nonce="nonce-codex-manual-1", runtime="codex", tuning={"model": "", "effort": "", "mode": "manual"})
+                res_codex_manual = p2p_bridge.verify_and_execute_prompt(
+                    codex_manual, peer_b_pub, [owner_pub], default_cwd=td, replay_guard=p2p_bridge.ReplayGuard(),
+                )
+                self.assertFalse(res_codex_manual["ok"])
+                self.assertIn("does not support tuning.mode='manual'", res_codex_manual["error"])
+                self.assertEqual(bridge_calls, [])
+
+                # 5. Supported runtime+mode combinations succeed with enforced CLI flags.
+                claude_ro = dict(base_env, turn_nonce="nonce-claude-ro-1", runtime="claude", tuning={"model": "sonnet", "effort": "high", "mode": "read-only"})
+                res_claude = p2p_bridge.verify_and_execute_prompt(
+                    claude_ro, peer_b_pub, [owner_pub], default_cwd=td, replay_guard=p2p_bridge.ReplayGuard(),
+                )
+                self.assertTrue(res_claude["ok"], res_claude)
+                self.assertEqual(bridge_calls[-1][0], "claude")
+                self.assertEqual(bridge_calls[-1][2], ("--permission-mode", "plan"))
+
+                codex_ro = dict(base_env, turn_nonce="nonce-codex-ro-1", runtime="codex", tuning={"model": "", "effort": "", "mode": "read-only"})
+                res_codex = p2p_bridge.verify_and_execute_prompt(
+                    codex_ro, peer_b_pub, [owner_pub], default_cwd=td, replay_guard=p2p_bridge.ReplayGuard(),
+                )
+                self.assertTrue(res_codex["ok"], res_codex)
+                self.assertEqual(bridge_calls[-1][0], "codex")
+                self.assertEqual(bridge_calls[-1][2], ("--sandbox", "read-only"))
+
+                # 6. Default/empty mode on Hermes continues to succeed.
+                hermes_default = dict(base_env, turn_nonce="nonce-hermes-def-1", runtime="hermes", tuning={"model": "", "effort": "", "mode": ""})
+                res_hermes_def = p2p_bridge.verify_and_execute_prompt(
+                    hermes_default, peer_b_pub, [owner_pub], default_cwd=td, replay_guard=p2p_bridge.ReplayGuard(),
+                )
+                self.assertTrue(res_hermes_def["ok"], res_hermes_def)
+                self.assertEqual(bridge_calls[-1][0], "hermes")
+                self.assertEqual(bridge_calls[-1][2], ())
+
+    def test_cli_p2p_exec_never_imports_honcho_push_or_ota(self) -> None:
+        cli_path = REPO_ROOT / "plugin" / "geminish" / "cli.py"
+        probe = (
+            "import io, json, runpy, sys\n"
+            f"cli_path = {str(cli_path)!r}\n"
+            f"vec = json.loads({json.dumps(self.vec)!r})\n"
+            "sys.argv = [cli_path, 'p2p-exec', '--local-peer-pub', vec['peer_a_pub'], '--owner-pub', vec['owner_pub']]\n"
+            "sys.stdin = io.StringIO(json.dumps(vec['envelope']) + '\\n')\n"
+            "out_buf = io.StringIO()\n"
+            "real_stdout = sys.stdout\n"
+            "sys.stdout = out_buf\n"
+            "rc = 0\n"
+            "try:\n"
+            "    runpy.run_path(cli_path, run_name='__main__')\n"
+            "except SystemExit as exc:\n"
+            "    rc = int(exc.code or 0)\n"
+            "finally:\n"
+            "    sys.stdout = real_stdout\n"
+            "forbidden = ('client', 'ota', 'push', 'mailbox', 'stream_pub', 'e2ee', 'honcho')\n"
+            "bad = [m for m in sorted(sys.modules) if any(k in m.split('.') for k in forbidden)]\n"
+            "lines = [json.loads(l) for l in out_buf.getvalue().splitlines() if l.strip()]\n"
+            "print(json.dumps({'rc': rc, 'bad': bad, 'lines': lines}))\n"
+        )
+        env_vars = dict(os.environ, GEMINISE_CONFIG="/nonexistent/config.yaml")
+        proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env_vars, check=True)
+        report = json.loads(proc.stdout.strip())
+        self.assertEqual(report["rc"], 0)
+        self.assertEqual(report["bad"], [], f"cli.py p2p-exec imported forbidden modules: {report['bad']}")
+        self.assertEqual(len(report["lines"]), 1)
+        self.assertFalse(report["lines"][0]["ok"])
+        self.assertIn("target_peer_pubkey mismatch", report["lines"][0]["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

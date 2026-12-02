@@ -316,7 +316,7 @@ func TestIdentitySaveLoadPermissionEnforcement(t *testing.T) {
 	if err := SaveIdentity(path, id); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkIdentityFilePermissions(path); err != nil {
+	if _, err := ReadPrivateFileChecked(path); err != nil {
 		t.Fatalf("saved identity failed permission check: %v", err)
 	}
 	if runtime.GOOS != "windows" {

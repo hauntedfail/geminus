@@ -32,7 +32,8 @@ const (
 )
 
 var (
-	ErrWSProtocol = errors.New("p2p: websocket framing error")
+	ErrWSProtocol  = errors.New("p2p: websocket framing error")
+	wsSetupTimeout = wsDialTimeout
 )
 
 type wsConn struct {
@@ -82,6 +83,14 @@ func dialWSContext(ctx context.Context, rawURL string, tlsCfg *tls.Config, pinne
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// Always bound TCP connect, TLS handshake, and HTTP WebSocket upgrade (#14).
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, wsSetupTimeout)
+		defer cancel()
+	}
+	setupDL, _ := ctx.Deadline()
+
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
@@ -115,9 +124,16 @@ func dialWSContext(ctx context.Context, rawURL string, tlsCfg *tls.Config, pinne
 		if dialErr != nil {
 			return nil, dialErr
 		}
+		_ = rawConn.SetDeadline(setupDL)
 		tlsConn := tls.Client(rawConn, cfg)
 		if hsErr := tlsConn.HandshakeContext(ctx); hsErr != nil {
 			_ = rawConn.Close()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if errors.Is(hsErr, os.ErrDeadlineExceeded) {
+				return nil, context.DeadlineExceeded
+			}
 			return nil, hsErr
 		}
 		conn = tlsConn
@@ -144,12 +160,9 @@ func dialWSContext(ctx context.Context, rawURL string, tlsCfg *tls.Config, pinne
 		_ = conn.Close()
 	})
 	defer stopUpgrade()
-	hasUpgradeDL := false
-	if dl, ok := ctx.Deadline(); ok {
-		hasUpgradeDL = true
-		_ = conn.SetDeadline(dl)
-		defer func() { _ = conn.SetDeadline(time.Time{}) }()
-	}
+	hasUpgradeDL := true
+	_ = conn.SetDeadline(setupDL)
+	defer func() { _ = conn.SetDeadline(time.Time{}) }()
 
 	var keyRaw [16]byte
 	if _, err := rand.Read(keyRaw[:]); err != nil {

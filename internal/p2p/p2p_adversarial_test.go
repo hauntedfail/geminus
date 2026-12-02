@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -973,12 +974,17 @@ func TestCLIGuardrailsFixes18To22(t *testing.T) {
 		t.Fatalf("owner-keygen failed: %s", errb.String())
 	}
 	ownerPub := strings.TrimSpace(out.String())
-	info, err := os.Stat(ownerKey)
-	if err != nil {
-		t.Fatal(err)
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(ownerKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("#21 violation: owner key mode = %o, want 0600", info.Mode().Perm())
+		}
 	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("#21 violation: owner key mode = %o, want 0600", info.Mode().Perm())
+	if _, err := LoadOwnerPrivateKey(ownerKey); err != nil {
+		t.Fatalf("#16/#07 violation: LoadOwnerPrivateKey rejected generated owner key: %v", err)
 	}
 
 	// Generate peer and client identities for #19, #20, #22 checks.
