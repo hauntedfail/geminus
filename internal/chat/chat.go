@@ -28,29 +28,34 @@ import (
 	"github.com/hauntedfail/geminus/internal/wire"
 )
 
-const usage = `geminus talks to the agents on your other computers, through Honcho.
+const usage = `geminus talks to agents on your other computers — Post-Quantum P2P by default.
+Legacy Honcho transport is deprecated (backward-compatible until EOL in v1.0.0).
 
 Usage:
-  geminus                  talk to the default persona, or pick one
-  geminus NAME [HARNESS]   talk to NAME (optionally with HARNESS)
-  geminus persona          list personas and exit
-  geminus persona NAME     talk to NAME
-  geminus update           install the latest release of geminus
-  geminus keygen           generate an Ed25519 human signing key on this computer
+  geminus                     talk to the default peer (P2P by default)
+  geminus NAME [HARNESS]      talk to NAME (P2P if configured; legacy Honcho fallback with warning)
+  geminus verify              run out-of-the-box P2P cryptographic & wire-privacy verification
+  geminus channel [CMD]       show/switch OTA channel (latest|beta), pin/unpin version, or list versions
+  geminus update [FLAGS]      install OTA update (--channel latest|beta, --pin VER, --unpin, --versions, --status)
+  geminus persona             list personas and exit
+  geminus persona NAME        talk to NAME (P2P if configured; legacy Honcho fallback)
+  geminus p2p <SUBCMD>        standalone P2P CLI (keygen|owner-keygen|relay|node|dial|verify)
+  geminus keygen              generate an Ed25519 human signing key on this computer
   geminus version | help
 
 Options:
-  --harness ID             use this agent program instead of the default
-  --cwd DIR                directory on that computer for a new conversation
-  --continue, -c           reopen the latest conversation
-  --resume ID              reopen a conversation by ID
-  --clawd, --no-clawd      enable or disable Clawd mode (Claude Code look)
-  --notify MODE            terminal notifications (auto, ghostty, orca, osc9, osc99, bell, all, off)
-  --no-notify              disable terminal notifications
-  --p2p                    run fail-closed P2P Privacy chat (zero Honcho, zero OTA)
+  --harness ID                use this agent program instead of the default
+  --cwd DIR                   directory on that computer for a new conversation
+  --legacy-honcho             [DEPRECATED] force legacy Honcho transport (EOL in v1.0.0)
+  --no-ota                    disable in-session OTA checks for this run
+  --continue, -c              reopen the latest legacy Honcho conversation
+  --resume ID                 reopen a legacy Honcho conversation by ID
+  --clawd, --no-clawd         enable or disable Clawd mode (Claude Code look)
+  --notify MODE               terminal notifications (auto, ghostty, orca, osc9, osc99, bell, all, off)
+  --no-notify                 disable terminal notifications
+  --p2p                       strict fail-closed P2P Privacy mode (explicit flags; zero Honcho, zero OTA)
 
-Everything else is chosen inside geminus (type /help there). geminus keeps
-no files: personas, conversations and your defaults live in Honcho.
+Type /help inside a session for interactive commands (/proof, /status, /update, /config).
 `
 
 const commandHelp = `geminus commands
@@ -76,8 +81,8 @@ const commandHelp = `geminus commands
                          choice, its number, or y/s/a/n when offered
   /cwd save              pin this directory for the selected persona
   /status                show persona, harness, bridge and conversation
-  /update [auto on|off]  install the latest release of geminus and carry on
-                         in this conversation, or toggle automatic updates
+  /update [CMD]          install OTA update, or run: status, channel latest|beta,
+                         pin VERSION, unpin, versions, auto on|off
   /config                open interactive settings menu (auto-update, Post-Human, Clawd, UI, defaults)
   /post-human [on|off]   toggle Post-Human (Helix) modal editing in the prompt box
   /clawd [on|off|status] toggle Clawd mode (Claude Code visual interface)
@@ -191,9 +196,12 @@ type App struct {
 
 	// Updates is the server geminus releases come from; Exe is this program's
 	// own file; Restart replaces it in-process. Without Updates nothing runs.
-	Updates *updates.Client
-	Exe     string
-	Restart func(exe string, args []string) (int, error)
+	Updates        *updates.Client
+	Exe            string
+	Restart        func(exe string, args []string) (int, error)
+	localCfg       profile.LocalConfig
+	localCfgLoaded bool
+	legacyNotice   string
 	// newer is the version of a release newer than this program, once
 	// newerFound has delivered it. restarting is set by /update when the
 	// new program is to take over, with restartWith as its arguments and
@@ -227,13 +235,36 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errw io.Writer) 
 	if hasP2PFlag(args) {
 		return runP2PChat(ctx, args, in, out, errw)
 	}
+	req := parseArgs(args)
+	if req.verify {
+		return runVerifyCommand(ctx, out, errw)
+	}
+	if code, handled := maybeRunDefaultP2P(ctx, req, in, out, errw); handled {
+		return code
+	}
+
 	interrupt := make(chan os.Signal, 1)
 	// SIGTERM too: the terminal has to be put back before leaving.
 	signal.Notify(interrupt, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(interrupt)
 
-	req := parseArgs(args)
 	app := &App{Out: newPrinter(out, isTerminal(out) && os.Getenv("NO_COLOR") == ""), ctx: ctx, interrupt: interrupt}
+	if req.update || req.channel {
+		if req.updateReq.status {
+			return app.main(req, in, errw)
+		}
+		client, err := newStandaloneUpdateClient(os.Getenv)
+		if err != nil {
+			fmt.Fprintln(errw, "geminus:", sanitize(err.Error()))
+			return 1
+		}
+		app.Updates = client
+		if exe, err := updates.Executable(); err == nil {
+			app.Exe = exe
+			updates.Sweep(exe)
+		}
+		return app.main(req, in, errw)
+	}
 	if !req.badUsage && !req.version && !req.help && !req.keygen {
 		prof, err := profile.Load()
 		if err != nil {
@@ -249,141 +280,31 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errw io.Writer) 
 			return 1
 		}
 		app.Profile, app.Honcho = prof, client
-		app.Updates = &updates.Client{Base: updates.Base(os.Getenv), Secret: prof.Secret, Key: updates.ReleaseKey(), Now: time.Now,
-			Agent: "geminus/" + version.Version,
-			// A signed request is for one address: it does not follow a
-			// redirect to another.
-			HTTP: &http.Client{Timeout: updateLimit, CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			}}}
+		if !req.noOTA {
+			app.Updates = &updates.Client{Base: updates.Base(os.Getenv), Secret: prof.Secret, Key: updates.ReleaseKey(), Now: time.Now,
+				Agent: "geminus/" + version.Version,
+				// A signed request is for one address: it does not follow a
+				// redirect to another.
+				HTTP: &http.Client{Timeout: updateLimit, CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				}}}
+		}
 		app.Restart = restart
 		if exe, err := updates.Executable(); err == nil {
 			app.Exe = exe
 			updates.Sweep(exe)
 		}
+		if !req.list && req.release == "" {
+			if req.legacyHoncho {
+				app.legacyNotice = legacyHonchoDeprecationNotice
+			} else if req.persona != "" {
+				app.legacyNotice = fmt.Sprintf("⚠ [DEPRECATED] peer %q has no local P2P route; using legacy Honcho transport for backward compatibility (EOL in v1.0.0).", req.persona)
+			} else {
+				app.legacyNotice = legacyHonchoDeprecationNotice
+			}
+		}
 	}
 	return app.main(req, in, errw)
-}
-
-// request is what the command line asked for.
-type request struct {
-	list                    bool
-	persona, harness, cwd   string
-	resume                  string
-	latest                  bool
-	version, help, badUsage bool
-	// update is `geminus update`; release is the version of
-	// `geminus release VERSION [--download DIR]`; keygen is `geminus keygen`.
-	update        bool
-	keygen        bool
-	release       string
-	releaseOut    string
-	clawd, noClawd bool
-	notify        string
-	noNotify      bool
-}
-
-func parseArgs(args []string) request {
-	var r request
-	usedPersonaCmd := false
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		value := func() string {
-			i++
-			if i >= len(args) || strings.HasPrefix(args[i], "-") {
-				r.badUsage = true
-				return ""
-			}
-			return args[i]
-		}
-		switch {
-		case i == 0 && (arg == "version" || arg == "--version" || arg == "-v"):
-			if len(args) != 1 {
-				r.badUsage = true
-			} else {
-				r.version = true
-			}
-		case i == 0 && (arg == "help" || arg == "--help" || arg == "-h"):
-			if len(args) != 1 {
-				r.badUsage = true
-			} else {
-				r.help = true
-			}
-		case i == 0 && arg == "update":
-			if len(args) != 1 {
-				r.badUsage = true
-			} else {
-				r.update = true
-			}
-		case i == 0 && arg == "keygen":
-			if len(args) != 1 {
-				r.badUsage = true
-			} else {
-				r.keygen = true
-			}
-		case i == 0 && arg == "release":
-			switch {
-			case len(args) == 2 && args[1] != "" && !strings.HasPrefix(args[1], "-"):
-				r.release = args[1]
-			case len(args) == 4 && args[1] != "" && !strings.HasPrefix(args[1], "-") &&
-				args[2] == "--download" && args[3] != "" && !strings.HasPrefix(args[3], "-"):
-				r.release = args[1]
-				r.releaseOut = args[3]
-			default:
-				r.badUsage = true
-			}
-			i = len(args) - 1
-		case i == 0 && arg == "persona":
-			usedPersonaCmd = true
-			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
-				i++
-				r.persona = args[i]
-			} else {
-				r.list = true
-			}
-		case arg == "--harness" || arg == "-H":
-			if r.harness != "" {
-				r.badUsage = true
-			} else {
-				r.harness = value()
-			}
-		case arg == "--cwd":
-			r.cwd = value()
-		case arg == "--resume":
-			r.resume = value()
-		case arg == "--continue" || arg == "-c":
-			r.latest = true
-		case arg == "--clawd":
-			r.clawd = true
-		case arg == "--no-clawd":
-			r.noClawd = true
-		case arg == "--notify":
-			if r.notify != "" {
-				r.badUsage = true
-			} else {
-				v := value()
-				if _, ok := tui.ParseNotifyMode(v); !ok {
-					r.badUsage = true
-				} else {
-					r.notify = v
-				}
-			}
-		case arg == "--no-notify":
-			r.noNotify = true
-		case arg != "" && !strings.HasPrefix(arg, "-") && !r.list && r.persona == "":
-			r.persona = arg
-		case arg != "" && !strings.HasPrefix(arg, "-") && !r.list && !usedPersonaCmd && r.harness == "":
-			r.harness = arg
-		default:
-			r.badUsage = true
-		}
-	}
-	reopen := r.resume != "" || r.latest
-	if r.list && (r.harness != "" || reopen || r.cwd != "") || r.resume != "" && r.latest ||
-		reopen && (r.harness != "" || r.cwd != "") || r.clawd && r.noClawd || r.notify != "" && r.noNotify {
-		r.badUsage = true
-	}
-	return r
 }
 
 // Main runs a command line against the input in, for tests.
@@ -402,8 +323,10 @@ func (a *App) main(req request, in io.Reader, errw io.Writer) int {
 	case req.help:
 		a.Out.write(usage)
 		return 0
-	case req.update:
-		return a.updateCommand(errw)
+	case req.verify:
+		return runVerifyCommand(a.ctx, a.Out.w, errw)
+	case req.update || req.channel:
+		return a.updateCommandReq(req.updateReq, errw)
 	case req.keygen:
 		keyPath, pubHex, err := profile.GenerateHumanKey()
 		if err != nil {
@@ -487,6 +410,9 @@ func (a *App) main(req request, in io.Reader, errw io.Writer) int {
 			return 1
 		}
 		a.Out.line(a.Out.fail("✗ " + err.Error()))
+	}
+	if a.legacyNotice != "" {
+		a.Out.line(a.Out.warn(a.legacyNotice))
 	}
 	if updatedFrom != "" && updatedFrom != version.Version {
 		if a.clawdEnabled() {

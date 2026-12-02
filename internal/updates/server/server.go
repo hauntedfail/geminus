@@ -37,9 +37,10 @@ import (
 )
 
 const (
-	manifestName = "manifest.json"
-	latestName   = "latest"
-	tmpPrefix    = ".tmp-"
+	manifestName   = "manifest.json"
+	latestName     = "latest"
+	latestBetaName = "latest-beta"
+	tmpPrefix      = ".tmp-"
 	// defaultLimit bounds one build.
 	defaultLimit = 15 * time.Minute
 	// maxReason is how much of what a failed build said is kept: its end,
@@ -99,6 +100,8 @@ func New(c Config) *Server {
 	s.ctx, s.stop = context.WithCancel(context.Background())
 	s.sweep()
 	s.mux.HandleFunc("GET "+prefix+"/latest", s.signed(s.latest))
+	s.mux.HandleFunc("GET "+prefix+"/versions", s.signed(s.versions))
+	s.mux.HandleFunc("GET "+prefix+"/channel/{channel}/latest", s.signed(s.channelLatest))
 	s.mux.HandleFunc("GET "+prefix+"/{version}", s.signed(s.manifest))
 	s.mux.HandleFunc("GET "+prefix+"/{version}/{target}", s.signed(s.program))
 	s.mux.HandleFunc("POST "+prefix+"/{version}", s.signed(s.release))
@@ -175,7 +178,7 @@ func (s *Server) signed(next func(w http.ResponseWriter, r *http.Request) answer
 				return refuse(http.StatusUnauthorized, err.Error())
 			}
 			if v := r.PathValue("version"); v != "" && !updates.IsRelease(v) {
-				return refuse(http.StatusNotFound, "not a release: a version is X.Y.Z")
+				return refuse(http.StatusNotFound, "not a release: a version is X.Y.Z or X.Y.Z-beta.N")
 			}
 			if t := r.PathValue("target"); t != "" && !updates.ValidTarget(t) {
 				return refuse(http.StatusNotFound, "not a target: a target is <os>-<arch>")
@@ -322,17 +325,17 @@ func (s *Server) release(w http.ResponseWriter, r *http.Request) answer {
 	version := r.PathValue("version")
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	latest, err := s.latestVersion()
+	tip, err := s.channelTipForRelease(version)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return s.fail("read the latest release", err)
 	}
-	newest := err != nil || updates.Older(latest, version)
+	newest := err != nil || updates.Older(tip, version)
 	switch _, _, err := s.readManifest(version); {
 	case err == nil:
 		// Built before, and a release never changes. If that run stopped
-		// before the release became the latest, finish that.
+		// before the release became the latest for its channel, finish that.
 		if newest {
-			if err := s.replace(latestName, []byte(version+"\n")); err != nil {
+			if err := s.advanceChannelPointers(version); err != nil {
 				return s.fail("store the latest release", err)
 			}
 		}
@@ -348,7 +351,7 @@ func (s *Server) release(w http.ResponseWriter, r *http.Request) answer {
 	case s.building != "":
 		return refuse(http.StatusConflict, "release "+s.building+" is being built; ask again when it is done")
 	case !newest:
-		return refuse(http.StatusConflict, "release "+version+" is not newer than the latest, "+latest)
+		return refuse(http.StatusConflict, "release "+version+" is not newer than the latest, "+tip)
 	}
 	s.building, s.last = version, updates.Build{Version: version, State: updates.Building}
 	s.builds.Add(1)
@@ -463,7 +466,7 @@ func (s *Server) store(version, work string) (updates.Manifest, error) {
 	if err := s.replace(version+"/"+manifestName, raw); err != nil {
 		return updates.Manifest{}, fmt.Errorf("store the manifest: %w", err)
 	}
-	if err := s.replace(latestName, []byte(version+"\n")); err != nil {
+	if err := s.advanceChannelPointers(version); err != nil {
 		return updates.Manifest{}, fmt.Errorf("store the latest release: %w", err)
 	}
 	return m, nil

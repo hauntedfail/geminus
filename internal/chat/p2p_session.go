@@ -29,6 +29,7 @@ const (
 
 type p2pConfig struct {
 	enabled   bool
+	peerName  string
 	tier      int
 	identity  string
 	peerPub   string
@@ -46,6 +47,15 @@ type p2pConfig struct {
 	runtime   string
 	cwd       string
 	timeout   time.Duration
+}
+
+// p2pOTA is an optional callback bridge supplied only in default Tier 1 P2P
+// sessions. Explicit `--p2p` privacy mode and Tier 2 Tor always pass nil so
+// zero OTA or HTTP calls occur (IF-5 / IF-9).
+type p2pOTA interface {
+	Summary() string
+	CheckNewer(ctx context.Context) (version string, auto bool)
+	RunCommand(ctx context.Context, arg string) (output string, installed bool, err error)
 }
 
 type p2pStoredReply struct {
@@ -223,17 +233,25 @@ func p2pTierLabel(mode p2pwire.TransportMode) string {
 // It NEVER loads Honcho profiles, NEVER initializes honcho.Client, NEVER runs
 // auto-updates/OTA, and NEVER makes third-party network calls (IF-5 / IF-9).
 func runP2PChat(ctx context.Context, args []string, in io.Reader, out, errw io.Writer) int {
-	runCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-	defer stopSig()
-
 	cfg, err := parseP2PConfig(args, errw)
 	if err != nil {
 		return 2
 	}
+	return runP2PWithConfig(ctx, cfg, nil, in, out, errw)
+}
+
+func runP2PWithConfig(ctx context.Context, cfg p2pConfig, ota p2pOTA, in io.Reader, out, errw io.Writer) int {
+	runCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+
 	tier, err := validateP2PConfig(cfg)
 	if err != nil {
 		fmt.Fprintf(errw, "geminus: p2p: %v\n", err)
 		return 1
+	}
+	if tier == p2pwire.ModeP2PPrivacyTier2 {
+		// Tier 2 (Tor) strictly forbids OTA / clearnet calls (IF-5 / IF-9).
+		ota = nil
 	}
 
 	localID, err := p2pcrypto.LoadIdentity(cfg.identity)
@@ -310,7 +328,7 @@ func runP2PChat(ctx context.Context, args []string, in io.Reader, out, errw io.W
 		coverWg.Wait()
 	}()
 
-	return runP2PLoop(runCtx, ep, ownerPriv, cfg, tier, store, in, out, errw)
+	return runP2PLoop(runCtx, ep, ownerPriv, cfg, tier, store, ota, in, out, errw)
 }
 
 func runP2PLoop(
@@ -320,6 +338,7 @@ func runP2PLoop(
 	cfg p2pConfig,
 	tier p2pwire.TransportMode,
 	store *p2pwire.LocalStore,
+	ota p2pOTA,
 	in io.Reader,
 	out, errw io.Writer,
 ) int {
@@ -328,20 +347,60 @@ func runP2PLoop(
 	tierLabel := p2pTierLabel(tier)
 	sessionID := "p2p-" + randomP2PHex(8)
 	turns := 0
+	ownerPub := ownerPriv.Public().(ed25519.PublicKey)
+	proof := ep.SecurityProof(ownerPub)
 
 	fmt.Fprintf(out, "geminus p2p connected (%s · %s · peer %s · session %s)\n", tierLabel, ep.Bearer.Kind(), peerShort, sessionID)
+	fmt.Fprintln(out, proof.FormatBanner())
+
+	var otaTicker *time.Ticker
+	var otaTick <-chan time.Time
+	lastNotified := ""
+	if ota != nil {
+		if newer, auto := ota.CheckNewer(ctx); newer != "" {
+			lastNotified = newer
+			if auto {
+				if said, installed, err := ota.RunCommand(ctx, ""); err == nil && installed {
+					fmt.Fprintf(out, "◆ auto-updated: %s (takes effect on next restart)\n", said)
+				}
+			} else {
+				fmt.Fprintf(out, "◆ update available: %s (run /update)\n", newer)
+			}
+		}
+		otaTicker = time.NewTicker(updateCheckEvery)
+		defer otaTicker.Stop()
+		otaTick = otaTicker.C
+	}
 
 	lines := readLines(in)
 	interactive := isTerminal(in)
 	for {
 		if interactive {
-			fmt.Fprintf(out, "p2p[%s] ❯ ", tierLabel)
+			label := tierLabel
+			if cfg.peerName != "" {
+				label = cfg.peerName + "/" + tierLabel
+			}
+			fmt.Fprintf(out, "p2p[%s] ❯ ", label)
 		}
 		var rawLine string
 		var ok bool
 		select {
 		case <-ctx.Done():
 			return 0
+		case <-otaTick:
+			if ota != nil {
+				if newer, auto := ota.CheckNewer(ctx); newer != "" && newer != lastNotified {
+					lastNotified = newer
+					if auto {
+						if said, installed, err := ota.RunCommand(ctx, ""); err == nil && installed {
+							fmt.Fprintf(out, "\n◆ auto-updated: %s (takes effect on next restart)\n", said)
+						}
+					} else {
+						fmt.Fprintf(out, "\n◆ update available: %s (run /update)\n", newer)
+					}
+				}
+			}
+			continue
 		case rawLine, ok = <-lines:
 			if !ok {
 				return 0
@@ -356,18 +415,41 @@ func runP2PLoop(
 		case line == "/quit" || line == "/exit":
 			fmt.Fprintln(out, "p2p session closed")
 			return 0
+		case line == "/proof":
+			fmt.Fprintln(out, ep.SecurityProof(ownerPub).FormatDetailed())
+			continue
 		case line == "/status":
 			storeState := "off"
 			if store != nil {
 				storeState = "encrypted (" + cfg.storeDir + ")"
 			}
+			otaState := "disabled"
+			if ota != nil {
+				otaState = ota.Summary()
+			}
 			fmt.Fprintf(out,
-				"p2p status: mode=%s bearer=%s peer=%s session=%s runtime=%s cwd=%s turns=%d cover=%t store=%s honcho=disabled\n",
-				tierLabel, ep.Bearer.Kind(), peerShort, sessionID, cfg.runtime, cfg.cwd, turns, cfg.cover, storeState,
+				"p2p status: mode=%s bearer=%s peer=%s session=%s runtime=%s cwd=%s turns=%d cover=%t store=%s honcho=disabled ota=%s\n",
+				tierLabel, ep.Bearer.Kind(), peerShort, sessionID, cfg.runtime, cfg.cwd, turns, cfg.cover, storeState, otaState,
 			)
 			continue
+		case line == "/update" || strings.HasPrefix(line, "/update "):
+			if ota == nil {
+				fmt.Fprintln(out, "p2p ota: disabled in strict privacy mode (use `geminus update` outside --p2p)")
+				continue
+			}
+			arg := strings.TrimSpace(strings.TrimPrefix(line, "/update"))
+			said, installed, err := ota.RunCommand(ctx, arg)
+			if err != nil {
+				fmt.Fprintf(errw, "geminus: update: %v\n", err)
+				continue
+			}
+			fmt.Fprintln(out, "◆ "+said)
+			if installed {
+				fmt.Fprintln(out, "The new program runs the next time geminus starts.")
+			}
+			continue
 		case line == "/help":
-			fmt.Fprintln(out, "p2p commands: /status, /new [session-id], /quit, /help")
+			fmt.Fprintln(out, "p2p commands: /proof, /status, /update [status|channel|pin|unpin|versions|auto], /new [session-id], /quit, /help")
 			continue
 		case line == "/new" || strings.HasPrefix(line, "/new "):
 			arg := strings.TrimSpace(strings.TrimPrefix(line, "/new"))

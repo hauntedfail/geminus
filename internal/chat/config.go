@@ -66,6 +66,7 @@ func (a *App) printConfigSummary() {
 	}
 	u := a.defaults.UI
 	a.Out.line("geminus config (saved in Honcho)")
+	a.Out.line(fmt.Sprintf("  channel          %s (pin: %s; saved locally)", a.activeChannel(), emptyAsNone(a.pinnedVersion())))
 	a.Out.line(fmt.Sprintf("  auto_update      %s (%s)", onOff(a.autoUpdateEnabled()), a.autoUpdateSource()))
 	a.Out.line("  post_human       " + onOff(a.defaults.PostHumanEnabled()))
 	a.Out.line(fmt.Sprintf("  clawd            %s (%s)", onOff(a.clawdEnabled()), a.clawdSource()))

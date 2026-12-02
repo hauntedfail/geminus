@@ -46,6 +46,67 @@ func TestWhatIsAVersionAndWhatIsARelease(t *testing.T) {
 	}
 }
 
+func TestBetaVersionsOrderingAndChannels(t *testing.T) {
+	order := []string{
+		"0.7.0",
+		"0.8.0-dev",
+		"0.8.0-beta.1",
+		"0.8.0-beta.2",
+		"0.8.0-beta.10",
+		"0.8.0",
+		"0.8.1-beta.1",
+		"0.8.1",
+	}
+	for i, a := range order {
+		va, ok := ParseVersion(a)
+		if !ok {
+			t.Fatalf("%q is not read as a version", a)
+		}
+		for j, b := range order {
+			vb, _ := ParseVersion(b)
+			if got, want := va.Less(vb), i < j; got != want {
+				t.Errorf("%s < %s = %v, want %v", a, b, got, want)
+			}
+		}
+	}
+	for s, want := range map[string]struct {
+		release, stable, beta bool
+		channel               string
+	}{
+		"0.7.0":        {true, true, false, ChannelLatest},
+		"0.8.0-beta.1": {true, false, true, ChannelBeta},
+		"0.8.0-beta.12": {true, false, true, ChannelBeta},
+		"0.8.0-beta.0": {false, false, false, ""},
+		"0.8.0-beta.01": {false, false, false, ""},
+		"0.8.0-beta":   {false, false, false, ""},
+		"0.8.0-alpha.1": {false, false, false, ""},
+		"0.8.0-dev":    {false, false, false, ""},
+	} {
+		if got := IsRelease(s); got != want.release {
+			t.Errorf("IsRelease(%q) = %v, want %v", s, got, want.release)
+		}
+		if got := IsStableRelease(s); got != want.stable {
+			t.Errorf("IsStableRelease(%q) = %v, want %v", s, got, want.stable)
+		}
+		if got := IsBetaRelease(s); got != want.beta {
+			t.Errorf("IsBetaRelease(%q) = %v, want %v", s, got, want.beta)
+		}
+		if got := ChannelOf(s); got != want.channel {
+			t.Errorf("ChannelOf(%q) = %q, want %q", s, got, want.channel)
+		}
+	}
+	for raw, want := range map[string]string{
+		"latest": ChannelLatest, "stable": ChannelLatest, "main": ChannelLatest, "mainstream": ChannelLatest,
+		"beta": ChannelBeta, "BETA": ChannelBeta,
+		"nightly": "", "": "",
+	} {
+		got, ok := ParseChannel(raw)
+		if got != want || ok != (want != "") {
+			t.Errorf("ParseChannel(%q) = (%q, %v), want (%q, %v)", raw, got, ok, want, want != "")
+		}
+	}
+}
+
 func TestTargets(t *testing.T) {
 	if got := Target("windows", "amd64"); got != "windows-amd64" {
 		t.Errorf("Target = %q", got)
