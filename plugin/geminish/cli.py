@@ -20,16 +20,29 @@ import sys
 import threading
 import time
 
-if __package__ in (None, ""):  # run as a script: make the package importable by its directory name
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    __package__ = Path(__file__).resolve().parent.name
-    import importlib
-    importlib.import_module(__package__)  # relative imports need the parent package loaded
+def _ensure_package(*, load_init: bool = True) -> None:
+    """Make sibling modules importable when cli.py is invoked as a script."""
+    global __package__
+    pkg_dir = Path(__file__).resolve().parent
+    pkg_name = pkg_dir.name
+    if __package__ in (None, ""):
+        parent_dir = str(pkg_dir.parent)
+        if parent_dir not in sys.path:
+            sys.path.insert(0, parent_dir)
+        __package__ = pkg_name
+    existing = sys.modules.get(pkg_name)
+    if load_init:
+        if existing is None or not hasattr(existing, "__file__"):
+            sys.modules.pop(pkg_name, None)
+            import importlib
+            importlib.import_module(pkg_name)
+    elif existing is None:
+        import types
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(pkg_dir)]
+        pkg.__package__ = pkg_name
+        sys.modules[pkg_name] = pkg
 
-from . import __version__, bridge, client, ota, push  # noqa: E402
-from .config import ConfigError, load, prepare_state_dir  # noqa: E402
-from .mailbox import Mailbox, MailboxError  # noqa: E402
-from .store import Store  # noqa: E402
 
 log = logging.getLogger("geminish")
 RING_FLOOR = 1.0  # seconds between two reads caused by rings, however many rings arrive
@@ -38,6 +51,10 @@ OTA_RESTART_RETRY_SECONDS = 30.0
 
 
 def _open():
+    _ensure_package(load_init=True)
+    from .config import load, prepare_state_dir
+    from .mailbox import Mailbox
+    from .store import Store
     cfg = load()
     prepare_state_dir(cfg)
     mailbox = Mailbox(cfg.base_url, cfg.api_key, cfg.workspace, cfg.session,
@@ -54,6 +71,7 @@ def _logging(cfg, to_file: bool) -> None:
 
 
 def cmd_init(_args) -> int:
+    from . import client
     cfg, store, mailbox = _open()
     mailbox.ensure_session(tuple(member.peer for member in cfg.membership.members))
     client.sync(cfg, store, mailbox)
@@ -102,6 +120,10 @@ def _prepare_push(cfg, store, stop: threading.Event, ring: threading.Event, *, o
 
 def _start_listener(cfg, stop: threading.Event, ring: threading.Event) -> None:
     """The doorbell runs beside the timer and only ever makes the next read happen sooner."""
+    _ensure_package(load_init=True)
+    from . import push
+    from .mailbox import Mailbox
+    from .store import Store
     listener = push.Listener(
         me=cfg.me, secret=cfg.secret, store=Store(cfg.store_path), on_ring=ring.set,
         directory=Mailbox(cfg.base_url, cfg.api_key, cfg.workspace, cfg.session,
@@ -112,14 +134,24 @@ def _start_listener(cfg, stop: threading.Event, ring: threading.Event) -> None:
 def _in_flight_counts(owner, active_delegates_fn=None) -> tuple[int, int]:
     """Return ``(active_bridge_workers, active_delegated_threads)``."""
     workers = owner.active_workers() if hasattr(owner, "active_workers") else 0
-    delegates_fn = client.active_delegates if active_delegates_fn is None else active_delegates_fn
+    if active_delegates_fn is None:
+        _ensure_package(load_init=True)
+        from . import client
+        delegates_fn = client.active_delegates
+    else:
+        delegates_fn = active_delegates_fn
     delegates = delegates_fn()
     return workers, delegates
 
 
 def _try_restart_poller(restart_fn=None) -> bool:
     """Invoke ``ota.restart_poller()`` safely; return False on error instead of crashing cmd_poll."""
-    fn = ota.restart_poller if restart_fn is None else restart_fn
+    if restart_fn is None:
+        _ensure_package(load_init=True)
+        from . import ota
+        fn = ota.restart_poller
+    else:
+        fn = restart_fn
     try:
         fn()
         return True
@@ -138,6 +170,9 @@ def _maybe_restart_after_drain(owner, *, restart_fn=None, active_delegates_fn=No
 
 
 def cmd_poll(args) -> int:
+    _ensure_package(load_init=True)
+    from . import __version__, bridge, client, ota
+    from .mailbox import MailboxError
     cfg, store, mailbox = _open()
     _logging(cfg, to_file=not args.once and not args.foreground)
     stop, ring = threading.Event(), threading.Event()
@@ -264,6 +299,8 @@ def cmd_poll(args) -> int:
 
 
 def cmd_status(_args) -> int:
+    _ensure_package(load_init=True)
+    from . import __version__, bridge
     cfg, store, _ = _open()
     print(json.dumps({"version": __version__, "me": cfg.me, "session": cfg.session,
                       "members": list(cfg.membership.authorized), "honcho": cfg.base_url,
@@ -277,6 +314,8 @@ def cmd_status(_args) -> int:
 
 
 def cmd_send(args) -> int:
+    _ensure_package(load_init=True)
+    from . import client
     cfg, store, mailbox = _open()
     text = args.text if args.text is not None else sys.stdin.read()
     result = client.send(cfg, store, mailbox, text, to=args.to, kind=args.kind, stage=args.stage,
@@ -286,6 +325,8 @@ def cmd_send(args) -> int:
 
 
 def cmd_inbox(args) -> int:
+    _ensure_package(load_init=True)
+    from . import client
     cfg, store, mailbox = _open()
     client.sync(cfg, store, mailbox, inline=True)
     print(client.render_inbox(store.take_inbox(ref=args.ref)) or "(no new geminise mail)")
@@ -293,6 +334,8 @@ def cmd_inbox(args) -> int:
 
 
 def cmd_update(_args) -> int:
+    _ensure_package(load_init=True)
+    from . import __version__, ota
     cfg, _, _ = _open()
     plugin_res = ota.update_geminish(cfg, __version__)
     try:
@@ -304,6 +347,8 @@ def cmd_update(_args) -> int:
 
 
 def cmd_release(args) -> int:
+    _ensure_package(load_init=True)
+    from . import ota
     cfg, _, _ = _open()
     manifest = ota.trigger_plugin_release(cfg, args.version)
     print(json.dumps({"ok": True, "version": manifest["version"], "files": manifest["files"]},
@@ -312,6 +357,7 @@ def cmd_release(args) -> int:
 
 
 def cmd_delegate(args) -> int:
+    _ensure_package(load_init=True)
     from . import handle_delegate
     task = args.task if args.task is not None else sys.stdin.read()
     raw = handle_delegate({"to": args.to, "task": task, "wait_seconds": args.wait, "ref": args.ref})
@@ -322,7 +368,30 @@ def cmd_delegate(args) -> int:
         return 1
 
 
+def cmd_p2p_exec(args) -> int:
+    _ensure_package(load_init=False)
+    from . import p2p_bridge
+    return p2p_bridge.serve_stdio(
+        args.local_peer_pub,
+        args.owner_pubs,
+        default_cwd=args.cwd,
+        replay_state_path=args.replay_state,
+        timeout=args.timeout,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
+    args_list = sys.argv[1:] if argv is None else list(argv)
+    if args_list and args_list[0] == "p2p-exec":
+        _ensure_package(load_init=False)
+        from . import p2p_bridge
+        return p2p_bridge.main(args_list[1:])
+
+    _ensure_package(load_init=True)
+    from . import client, ota
+    from .config import ConfigError
+    from .mailbox import MailboxError
+
     parser = argparse.ArgumentParser(prog="geminish", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init").set_defaults(func=cmd_init)
@@ -353,7 +422,14 @@ def main(argv: list[str] | None = None) -> int:
     deleg.add_argument("--wait", type=int, default=240)
     deleg.add_argument("--ref", default=None)
     deleg.set_defaults(func=cmd_delegate)
-    args = parser.parse_args(argv)
+    p2p_exec = sub.add_parser("p2p-exec")
+    p2p_exec.add_argument("--local-peer-pub", required=True)
+    p2p_exec.add_argument("--owner-pub", action="append", required=True, dest="owner_pubs")
+    p2p_exec.add_argument("--cwd", default=None)
+    p2p_exec.add_argument("--replay-state", default=None)
+    p2p_exec.add_argument("--timeout", type=float, default=3600.0)
+    p2p_exec.set_defaults(func=cmd_p2p_exec)
+    args = parser.parse_args(args_list)
     try:
         return args.func(args)
     except (ConfigError, client.SendError, MailboxError, ota.OTAError) as exc:

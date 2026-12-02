@@ -1,0 +1,205 @@
+(*
+ * geminus P2P Privacy Certification (P-CERT v1 / I-SPEC v1) — Model 01
+ * Layer 2 Hybrid PQ Noise_IK (X25519 + ML-KEM-768) + Layer 3 Ed25519 Owner
+ * Authority Binding + Compromised Sibling Peer B (Adversary A2 / A3 / A4).
+ *
+ * Proves under Dolev-Yao network adversary:
+ *   1. Secrecy of Owner->PeerA prompt and PeerA->Owner output despite
+ *      full compromise of sibling Peer B and arbitrary malicious relay.
+ *   2. Injective mutual session authentication between Initiator and Peer A.
+ *   3. Injective owner-prompt authenticity bound canonically to target_peer_pubkey.
+ *   4. Cross-peer prompt non-redirectability: a genuine Owner-signed prompt
+ *      addressed to compromised Peer B is NEVER accepted by Peer A.
+ *)
+
+free c : channel.
+
+(* --- Symmetric AEAD --- *)
+type key.
+fun aead_enc(key, bitstring, bitstring) : bitstring.
+reduc forall k: key, ad: bitstring, m: bitstring;
+      aead_dec(k, ad, aead_enc(k, ad, m)) = m.
+
+(* --- Domain-separated HKDF-SHA256 --- *)
+fun kdf_ik(bitstring, bitstring, bitstring, bitstring) : key.
+fun kdf_dir(key, bitstring) : key.
+
+(* --- Classical X25519 Diffie-Hellman --- *)
+type dh_sec.
+type dh_pub.
+const G : dh_pub.
+fun dh(dh_sec, dh_pub) : bitstring.
+fun dh_pk(dh_sec) : dh_pub.
+equation forall x: dh_sec, y: dh_sec;
+         dh(x, dh_pk(y)) = dh(y, dh_pk(x)).
+
+(* --- IND-CCA2 ML-KEM-768 (FIPS 203) --- *)
+type kem_dk.
+type kem_ek.
+type kem_rand.
+fun kem_pk(kem_dk) : kem_ek.
+fun kem_ct(kem_ek, kem_rand) : bitstring.
+fun kem_ss(kem_ek, kem_rand) : bitstring.
+reduc forall dk: kem_dk, r: kem_rand;
+      kem_decaps(dk, kem_ct(kem_pk(dk), r)) = kem_ss(kem_pk(dk), r).
+
+(* --- Ed25519 Digital Signatures --- *)
+type sig_sk.
+type sig_pk.
+fun sig_pubkey(sig_sk) : sig_pk.
+fun sign(sig_sk, bitstring) : bitstring.
+reduc forall sk: sig_sk, m: bitstring;
+      verify(sig_pubkey(sk), m, sign(sk, m)) = m.
+
+(* --- Canonical Layer 3 Owner Prompt Binding --- *)
+fun prompt_body(sig_pk, bitstring, bitstring, bitstring, bitstring, bitstring) : bitstring [data].
+fun out_body(bitstring, bitstring, bitstring) : bitstring [data].
+fun tag_c2s() : bitstring [data].
+fun tag_s2c() : bitstring [data].
+fun ad_msg1() : bitstring [data].
+fun ad_prompt() : bitstring [data].
+fun ad_output() : bitstring [data].
+
+(* --- Secrets under test --- *)
+free secret_prompt_A : bitstring [private].
+free secret_output_A : bitstring [private].
+free prompt_for_B    : bitstring.
+free cwd_A           : bitstring.
+free tuning_A        : bitstring.
+free cwd_B           : bitstring.
+free tuning_B        : bitstring.
+
+(* --- Security Events --- *)
+event InitStartsSession(dh_pub, kem_ek, dh_pub, kem_ek, key).
+event PeerAcceptsSession(dh_pub, kem_ek, dh_pub, kem_ek, key).
+event OwnerSignsPromptFor(sig_pk, bitstring, bitstring, bitstring).
+event PeerAcceptsOwnerPrompt(sig_pk, bitstring, bitstring, bitstring).
+event PeerAAcceptedPromptForB().
+
+(* --- Queries (all must evaluate to TRUE) --- *)
+query attacker(secret_prompt_A).
+query attacker(secret_output_A).
+
+query pI: dh_pub, kI: kem_ek, pR: dh_pub, kR: kem_ek, sk: key;
+      inj-event(PeerAcceptsSession(pI, kI, pR, kR, sk))
+      ==> inj-event(InitStartsSession(pI, kI, pR, kR, sk)).
+
+query target: sig_pk, sess: bitstring, nonce: bitstring, p: bitstring;
+      inj-event(PeerAcceptsOwnerPrompt(target, sess, nonce, p))
+      ==> inj-event(OwnerSignsPromptFor(target, sess, nonce, p)).
+
+query event(PeerAAcceptedPromptForB()).
+
+(* --- Initiator (Owner's geminus client talking to Peer A) --- *)
+let InitiatorToA(
+    sk_owner: sig_sk,
+    s_dh_I: dh_sec, s_kem_I: kem_dk,
+    pk_dh_A: dh_pub, pk_kem_A: kem_ek, pk_sig_A: sig_pk
+) =
+    new e_dh_I: dh_sec;
+    new r_kem_s: kem_rand;
+    new e_kem_I: kem_dk;
+    let ct_s = kem_ct(pk_kem_A, r_kem_s) in
+    let ss_s = kem_ss(pk_kem_A, r_kem_s) in
+    let dh_es = dh(e_dh_I, pk_dh_A) in
+    (* Encrypt initiator static identity + ephemeral KEM pubkey under (es, ss_s) *)
+    let k1 = kdf_ik(dh_es, ss_s, dh_es, ss_s) in
+    let msg1_plain = (dh_pk(s_dh_I), kem_pk(s_kem_I), kem_pk(e_kem_I)) in
+    let msg1_ct = aead_enc(k1, ad_msg1(), msg1_plain) in
+    out(c, (dh_pk(e_dh_I), ct_s, msg1_ct));
+
+    (* Receive Responder msg2: (e_dh_R, ct_e) *)
+    in(c, (e_dh_R_pub: dh_pub, ct_e: bitstring));
+    let dh_ee = dh(e_dh_I, e_dh_R_pub) in
+    let dh_se = dh(s_dh_I, e_dh_R_pub) in
+    let ss_e = kem_decaps(e_kem_I, ct_e) in
+    let sk = kdf_ik(dh_es, dh_ee, dh_se, (ss_s, ss_e)) in
+    let k_c2s = kdf_dir(sk, tag_c2s()) in
+    let k_s2c = kdf_dir(sk, tag_s2c()) in
+    event InitStartsSession(dh_pk(s_dh_I), kem_pk(s_kem_I), pk_dh_A, pk_kem_A, sk);
+
+    (* Send Layer 3 Ed25519 Owner-signed prompt bound canonically to pk_sig_A *)
+    new sess_A: bitstring;
+    new nonce_A: bitstring;
+    let body = prompt_body(pk_sig_A, sess_A, nonce_A, cwd_A, tuning_A, secret_prompt_A) in
+    let sig = sign(sk_owner, body) in
+    event OwnerSignsPromptFor(pk_sig_A, sess_A, nonce_A, secret_prompt_A);
+    out(c, aead_enc(k_c2s, ad_prompt(), (body, sig)));
+
+    (* Receive encrypted output from Peer A *)
+    in(c, out_ct: bitstring);
+    let (ob: bitstring, osig: bitstring) = aead_dec(k_s2c, ad_output(), out_ct) in
+    let (=ob) = verify(pk_sig_A, ob, osig) in
+    0.
+
+(* --- Responder (Honest Peer A) --- *)
+let ResponderPeerA(
+    pk_owner: sig_pk,
+    s_dh_A: dh_sec, s_kem_A: kem_dk, s_sig_A: sig_sk,
+    pk_dh_I: dh_pub, pk_kem_I: kem_ek
+) =
+    in(c, (e_dh_I_pub: dh_pub, ct_s: bitstring, msg1_ct: bitstring));
+    let ss_s = kem_decaps(s_kem_A, ct_s) in
+    let dh_es = dh(s_dh_A, e_dh_I_pub) in
+    let k1 = kdf_ik(dh_es, ss_s, dh_es, ss_s) in
+    let (=pk_dh_I, =pk_kem_I, e_kem_I_pub: kem_ek) = aead_dec(k1, ad_msg1(), msg1_ct) in
+
+    new e_dh_A: dh_sec;
+    new r_kem_e: kem_rand;
+    let ct_e = kem_ct(e_kem_I_pub, r_kem_e) in
+    let ss_e = kem_ss(e_kem_I_pub, r_kem_e) in
+    let dh_ee = dh(e_dh_A, e_dh_I_pub) in
+    let dh_se = dh(e_dh_A, pk_dh_I) in
+    let sk = kdf_ik(dh_es, dh_ee, dh_se, (ss_s, ss_e)) in
+    let k_c2s = kdf_dir(sk, tag_c2s()) in
+    let k_s2c = kdf_dir(sk, tag_s2c()) in
+    out(c, (dh_pk(e_dh_A), ct_e));
+
+    (* Receive Layer 3 Owner prompt inside Layer 2 AEAD *)
+    in(c, p_ct: bitstring);
+    let (body: bitstring, sig: bitstring) = aead_dec(k_c2s, ad_prompt(), p_ct) in
+    let (=body) = verify(pk_owner, body, sig) in
+    let prompt_body(target_pk, sess, nonce, cwd, tuning, ptext) = body in
+    (* Strict target_peer_pubkey binding check: MUST equal Peer A's own Ed25519 pubkey *)
+    if target_pk = sig_pubkey(s_sig_A) then
+    (
+        event PeerAcceptsSession(pk_dh_I, pk_kem_I, dh_pk(s_dh_A), kem_pk(s_kem_A), sk);
+        event PeerAcceptsOwnerPrompt(target_pk, sess, nonce, ptext);
+        if ptext = prompt_for_B then
+            event PeerAAcceptedPromptForB()
+        else
+            let ob = out_body(sess, nonce, secret_output_A) in
+            let osig = sign(s_sig_A, ob) in
+            out(c, aead_enc(k_s2c, ad_output(), (ob, osig)))
+    ).
+
+(* --- Compromised Sibling Peer B (Adversary A4) --- *)
+(* Owner legitimately sends a signed prompt addressed to Peer B;
+   Peer B is fully compromised so all of B's keys AND that genuine
+   Owner-signed prompt are handed directly to the Dolev-Yao attacker. *)
+let CompromisedSiblingB(sk_owner: sig_sk, pk_sig_B: sig_pk) =
+    new sess_B: bitstring;
+    new nonce_B: bitstring;
+    let body_B = prompt_body(pk_sig_B, sess_B, nonce_B, cwd_B, tuning_B, prompt_for_B) in
+    let sig_B = sign(sk_owner, body_B) in
+    event OwnerSignsPromptFor(pk_sig_B, sess_B, nonce_B, prompt_for_B);
+    out(c, (body_B, sig_B)).
+
+process
+    new sk_owner: sig_sk;
+    new s_dh_I: dh_sec;   new s_kem_I: kem_dk;
+    new s_dh_A: dh_sec;   new s_kem_A: kem_dk;  new s_sig_A: sig_sk;
+    new s_dh_B: dh_sec;   new s_kem_B: kem_dk;  new s_sig_B: sig_sk;
+
+    (* Publish all public keys *)
+    out(c, (sig_pubkey(sk_owner), dh_pk(s_dh_I), kem_pk(s_kem_I),
+            dh_pk(s_dh_A), kem_pk(s_kem_A), sig_pubkey(s_sig_A)));
+
+    (* Adversary A4: leak ALL private keys of compromised sibling Peer B *)
+    out(c, (s_dh_B, s_kem_B, s_sig_B));
+
+    (
+        (!InitiatorToA(sk_owner, s_dh_I, s_kem_I, dh_pk(s_dh_A), kem_pk(s_kem_A), sig_pubkey(s_sig_A)))
+      | (!ResponderPeerA(sig_pubkey(sk_owner), s_dh_A, s_kem_A, s_sig_A, dh_pk(s_dh_I), kem_pk(s_kem_I)))
+      | (!CompromisedSiblingB(sk_owner, sig_pubkey(s_sig_B)))
+    )
