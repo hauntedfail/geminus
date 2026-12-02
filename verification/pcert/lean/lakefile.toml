@@ -1,0 +1,6 @@
+name = "p2p-invariants"
+version = "0.1.0"
+defaultTargets = ["P2PInvariants"]
+
+[[lean_lib]]
+name = "P2PInvariants"

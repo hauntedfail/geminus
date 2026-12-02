@@ -1,0 +1,83 @@
+(*
+ * geminus P2P Privacy Certification (P-CERT v1 / I-SPEC v1) — Model 02
+ * Double Ratchet + Periodic ML-KEM-768 Re-Encapsulation (PFS & PCS under A5).
+ *
+ * Timeline modeled:
+ *   Epoch 0: Initial session key rk0 -> msg key mk0 encrypts payload_e0,
+ *            symmetric ratchet advances rk0 -> rk1; mk0 and rk0 are erased.
+ *   Epoch 1: COMPROMISE! Adversary steals live ratchet state rk1 AND both
+ *            peers' long-term static DH/KEM keys (sk_dh_I, sk_dh_R, sk_kem_I, sk_kem_R).
+ *            (Epoch 1 payload is obviously exposed; excluded from secrecy query.)
+ *   Epoch 2: Post-Compromise Recovery (PCS): peers perform a fresh ephemeral
+ *            X25519 DH + ML-KEM-768 re-encapsulation ratchet step mixing
+ *            fresh entropy into rk1 -> rk2 -> mk2 encrypts payload_e2.
+ *
+ * Proves:
+ *   1. PFS: attacker(payload_e0) is FALSE (past epoch stays secret after compromise).
+ *   2. PCS: attacker(payload_e2) is FALSE (future epoch recovers secrecy after DH+KEM ratchet).
+ *)
+
+free c : channel.
+
+type key.
+fun aead_enc(key, bitstring, bitstring) : bitstring.
+reduc forall k: key, ad: bitstring, m: bitstring;
+      aead_dec(k, ad, aead_enc(k, ad, m)) = m.
+
+fun kdf_init(bitstring, bitstring) : key.
+fun kdf_msg(key) : key.
+fun kdf_next(key) : key.
+fun kdf_ratchet(key, bitstring, bitstring) : key.
+
+type dh_sec.
+type dh_pub.
+fun dh(dh_sec, dh_pub) : bitstring.
+fun dh_pk(dh_sec) : dh_pub.
+equation forall x: dh_sec, y: dh_sec;
+         dh(x, dh_pk(y)) = dh(y, dh_pk(x)).
+
+type kem_dk.
+type kem_ek.
+type kem_rand.
+fun kem_pk(kem_dk) : kem_ek.
+fun kem_ct(kem_ek, kem_rand) : bitstring.
+fun kem_ss(kem_ek, kem_rand) : bitstring.
+reduc forall dk: kem_dk, r: kem_rand;
+      kem_decaps(dk, kem_ct(kem_pk(dk), r)) = kem_ss(kem_pk(dk), r).
+
+free payload_e0 : bitstring [private].
+free payload_e2 : bitstring [private].
+const ad_e0 : bitstring.
+const ad_e2 : bitstring.
+
+query attacker(payload_e0).
+query attacker(payload_e2).
+
+process
+    (* Long-term static keys *)
+    new s_dh_I: dh_sec;  new s_kem_I: kem_dk;
+    new s_dh_R: dh_sec;  new s_kem_R: kem_dk;
+
+    (* Epoch 0 ephemeral handshake *)
+    new e0_dh_I: dh_sec; new e0_dh_R: dh_sec;
+    new e0_kem_R: kem_dk; new e0_r: kem_rand;
+    out(c, (dh_pk(e0_dh_I), dh_pk(e0_dh_R), kem_pk(e0_kem_R), kem_ct(kem_pk(e0_kem_R), e0_r)));
+
+    let rk0 = kdf_init(dh(e0_dh_I, dh_pk(e0_dh_R)), kem_ss(kem_pk(e0_kem_R), e0_r)) in
+    let mk0 = kdf_msg(rk0) in
+    let rk1 = kdf_next(rk0) in
+    (* Send Epoch 0 encrypted payload; rk0 and mk0 are erased after use *)
+    out(c, aead_enc(mk0, ad_e0, payload_e0));
+
+    (* === COMPROMISE AT EPOCH 1 === *)
+    (* Adversary A5 steals live ratchet state rk1 and ALL long-term static keys *)
+    out(c, (rk1, s_dh_I, s_kem_I, s_dh_R, s_kem_R));
+
+    (* === EPOCH 2: FRESH DH + ML-KEM-768 RATCHET STEP (PCS RECOVERY) === *)
+    new e2_dh_I: dh_sec; new e2_dh_R: dh_sec;
+    new e2_kem_R: kem_dk; new e2_r: kem_rand;
+    out(c, (dh_pk(e2_dh_I), dh_pk(e2_dh_R), kem_pk(e2_kem_R), kem_ct(kem_pk(e2_kem_R), e2_r)));
+
+    let rk2 = kdf_ratchet(rk1, dh(e2_dh_I, dh_pk(e2_dh_R)), kem_ss(kem_pk(e2_kem_R), e2_r)) in
+    let mk2 = kdf_msg(rk2) in
+    out(c, aead_enc(mk2, ad_e2, payload_e2))

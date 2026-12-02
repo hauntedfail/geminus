@@ -1,0 +1,72 @@
+(*
+ * geminus P2P Privacy Certification (P-CERT v1 / I-SPEC v1) — Model 03
+ * Harvest-Now-Decrypt-Later (HNDL) Quantum Adversary Model (Adversary A5).
+ *
+ * Models a quantum adversary who records the full Hybrid PQ Noise_IK handshake
+ * and encrypted session traffic in Phase 0, and in Phase 1 runs Shor's algorithm
+ * to recover ALL classical X25519 private keys (both static AND ephemeral!),
+ * while FIPS 203 ML-KEM-768 remains unbroken.
+ *
+ * Proves:
+ *   attacker(payload_hndl) is FALSE — classical DH break alone yields 0%
+ *   recovery of recorded Hybrid PQ session payloads.
+ *)
+
+free c : channel.
+
+type key.
+fun aead_enc(key, bitstring, bitstring) : bitstring.
+reduc forall k: key, ad: bitstring, m: bitstring;
+      aead_dec(k, ad, aead_enc(k, ad, m)) = m.
+
+fun kdf_hybrid(bitstring, bitstring, bitstring, bitstring, bitstring) : key.
+
+type dh_sec.
+type dh_pub.
+fun dh(dh_sec, dh_pub) : bitstring.
+fun dh_pk(dh_sec) : dh_pub.
+equation forall x: dh_sec, y: dh_sec;
+         dh(x, dh_pk(y)) = dh(y, dh_pk(x)).
+
+type kem_dk.
+type kem_ek.
+type kem_rand.
+fun kem_pk(kem_dk) : kem_ek.
+fun kem_ct(kem_ek, kem_rand) : bitstring.
+fun kem_ss(kem_ek, kem_rand) : bitstring.
+reduc forall dk: kem_dk, r: kem_rand;
+      kem_decaps(dk, kem_ct(kem_pk(dk), r)) = kem_ss(kem_pk(dk), r).
+
+free payload_hndl : bitstring [private].
+const ad_hndl : bitstring.
+
+query attacker(payload_hndl).
+
+process
+    (* Phase 0: Honest Hybrid PQ Noise_IK session recorded by HNDL adversary *)
+    new s_dh_I: dh_sec;   new s_dh_R: dh_sec;
+    new e_dh_I: dh_sec;   new e_dh_R: dh_sec;
+    new s_kem_R: kem_dk;  new r_s: kem_rand;
+    new e_kem_I: kem_dk;  new r_e: kem_rand;
+
+    let ct_s = kem_ct(kem_pk(s_kem_R), r_s) in
+    let ss_s = kem_ss(kem_pk(s_kem_R), r_s) in
+    let ct_e = kem_ct(kem_pk(e_kem_I), r_e) in
+    let ss_e = kem_ss(kem_pk(e_kem_I), r_e) in
+
+    (* Wire transcript recorded by adversary *)
+    out(c, (dh_pk(s_dh_I), dh_pk(s_dh_R), dh_pk(e_dh_I), dh_pk(e_dh_R),
+            kem_pk(s_kem_R), kem_pk(e_kem_I), ct_s, ct_e));
+
+    let sk = kdf_hybrid(
+        dh(e_dh_I, dh_pk(s_dh_R)),
+        dh(e_dh_I, dh_pk(e_dh_R)),
+        dh(s_dh_I, dh_pk(e_dh_R)),
+        ss_s,
+        ss_e
+    ) in
+    out(c, aead_enc(sk, ad_hndl, payload_hndl));
+
+    (* Phase 1: Q-Day — Shor's algorithm breaks ALL classical X25519 keys *)
+    phase 1;
+    out(c, (s_dh_I, s_dh_R, e_dh_I, e_dh_R))

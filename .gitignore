@@ -1,7 +1,10 @@
 # Build artifacts
 /geminus
 /geminus.exe
+/geminised
+/geminised.exe
 /dist/
+.lake/
 
 # Test and profiling output
 *.test

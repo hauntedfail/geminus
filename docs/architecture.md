@@ -22,7 +22,11 @@ geminus is the client for that and nothing else. It is deliberately a thin wrapp
 
 | Package | Responsibility |
 |---|---|
-| `cmd/geminus` | `main` only. |
+| `cmd/geminus` | `main` only (routes `geminus p2p` to `internal/p2p` and chat commands to `internal/chat`). |
+| `cmd/geminised` | Standalone pure-Go P2P Privacy daemon (`keygen`, `owner-keygen`, zero-ID stateless blind `relay`, edge `node`, and `dial`). |
+| `internal/p2pcrypto` | Pure-Go Layer 2 E2E session: Hybrid PQ `Noise_IK` (`X25519` + `crypto/mlkem` `ML-KEM-768`), Double Ratchet with epochal ML-KEM re-encapsulation, strict bucket padding (`256B`/`1024B`/`4096B`), 40-80ms stream coalescing, and Briar/Bramble BTP rotating ephemeral demux tags. |
+| `internal/p2pwire` | Layer 3 transport-neutral canonical Ed25519 owner signatures bound to `target_peer_pubkey`, peer-signed records, fail-closed policy state machine, and `0600` encrypted local session store. |
+| `internal/p2p` | Layer 1 pluggable bearers: Direct UDP with BTP rotating tags and Silent Drop, TLS 1.3/WSS 1-hop and 2-hop zero-ID stateless blind relays, and Tier 2 Tor v3 SOCKS5 (`ATYP=0x03` remote DNS). See [docs/p2p-privacy-spec.md](p2p-privacy-spec.md) and [docs/p2p-certification-contract.md](p2p-certification-contract.md). |
 | `internal/chat` | The terminal interface: picking persona and harness, sending, showing answers as they arrive, slash commands, and the prompt box with the status around it. |
 | `internal/wire` | The protocol: record shapes, signatures, the node card, the doorbell. |
 | `internal/honcho` | The Honcho HTTP calls geminus makes (direct or tunneled over `GE2E` v1); `honchotest` is an in-memory Honcho for tests. |

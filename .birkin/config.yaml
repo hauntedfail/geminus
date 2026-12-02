@@ -11,6 +11,7 @@ project:
     - ".git/**"
     - "**/.git/**"
     - "**/.venv/**"
+    - "**/.lake/**"
     - "**/__pycache__/**"
     - "**/*.pyc"
     - "**/dist/**"
@@ -47,10 +48,18 @@ architecture:
         - "internal/e2ee/**"
         - "internal/honcho/**"
         - "internal/wire/**"
+        - "internal/p2pcrypto/**"
+        - "internal/p2pwire/**"
         - "internal/splash/**"
         - "internal/tui/**"
       allowed_dependencies: []
-      remediation: "Foundation packages must remain independent of updates, chat, and entrypoints."
+      remediation: "Foundation packages must remain independent of p2p, updates, chat, and entrypoints."
+    - name: p2p
+      paths:
+        - "internal/p2p/**"
+      allowed_dependencies:
+        - foundation
+      remediation: "P2P bearers and runtime may depend only on foundation packages."
     - name: updates
       paths:
         - "internal/updates/**"
@@ -63,7 +72,8 @@ architecture:
       allowed_dependencies:
         - foundation
         - updates
-      remediation: "Terminal chat layer may depend only on foundation and updates packages."
+        - p2p
+      remediation: "Terminal chat layer may depend only on foundation, updates, and p2p packages."
     - name: entrypoints
       paths:
         - "cmd/**"
@@ -71,6 +81,7 @@ architecture:
       allowed_dependencies:
         - foundation
         - updates
+        - p2p
         - chat
       remediation: "CLI and release-build entrypoints compose lower layers only."
   forbidden_imports: []
@@ -130,9 +141,41 @@ proofs:
   require_zero_sorry: true
   require_standard_axioms_only: true
   prove_architecture: true
-  state_machines: []
+  state_machines:
+    - id: p2p-fail-closed-policy
+      states:
+        - p2p_tier1
+        - p2p_tier2
+        - p2p_closed
+      initial: p2p_tier1
+      terminal:
+        - p2p_closed
+      transitions:
+        - { from: p2p_tier1, to: p2p_tier1, label: direct_promoted }
+        - { from: p2p_tier1, to: p2p_closed, label: fail_closed_drop }
+        - { from: p2p_tier2, to: p2p_closed, label: fail_closed_drop }
+        - { from: p2p_tier1, to: p2p_tier2, label: operator_upgrade_tier2 }
+      forbidden_transitions: []
+      require_terminal_sink: true
+      require_all_states_reachable: true
   policies: []
-  lean_projects: []
+  lean_projects:
+    - name: p2p-invariants
+      dir: "verification/pcert/lean"
+      modules:
+        - "P2PInvariants"
+      theorems:
+        - "GeminusP2P.fail_closed_no_silent_fallback"
+        - "GeminusP2P.fail_closed_multi_step"
+        - "GeminusP2P.replay_window_monotonic"
+        - "GeminusP2P.replay_rejects_duplicate"
+        - "GeminusP2P.replay_rejects_below_window"
+        - "GeminusP2P.bucket_covers_payload"
+        - "GeminusP2P.bucket_always_aligned"
+        - "GeminusP2P.bucket_indistinguishable_tier1"
+        - "GeminusP2P.bucket_indistinguishable_tier2"
+        - "GeminusP2P.pairwise_domain_isolation"
+      parity_cmd: "go test -race -count=1 ./internal/p2pcrypto/... ./internal/p2pwire/..."
 
 workflow:
   enabled_contracts:
