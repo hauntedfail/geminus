@@ -12,6 +12,7 @@ import (
 	"net"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hauntedfail/geminus/internal/p2pcrypto"
@@ -284,6 +285,10 @@ func runCLITCPNode(
 
 	stopAccept := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	defer stopAccept()
+	const maxConcurrentTCPConns = 32
+	sem := make(chan struct{}, maxConcurrentTCPConns)
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for {
 		rawConn, err := ln.Accept()
 		if err != nil {
@@ -292,7 +297,18 @@ func runCLITCPNode(
 			}
 			return err
 		}
-		_ = handleConn(rawConn, true)
+		select {
+		case sem <- struct{}{}:
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				_ = handleConn(c, true)
+			}(rawConn)
+		default:
+			// Shed excess connections cleanly under load rather than exhausting FDs.
+			_ = rawConn.Close()
+		}
 		if ctx.Err() != nil {
 			return nil
 		}

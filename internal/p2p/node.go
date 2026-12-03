@@ -51,7 +51,7 @@ func DialSession(
 	defer hs.Close()
 	if err := bearer.SendFrame(ctx, msg1); err != nil {
 		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
-		return nil, fmt.Errorf("%w: send msg1: %v", p2pwire.ErrFailClosed, err)
+		return nil, fmt.Errorf("%w: send msg1: %w", p2pwire.ErrFailClosed, err)
 	}
 	const maxRelayStaleFrames = 16
 	_, isRelay := bearer.(*RelayFrameConn)
@@ -66,7 +66,7 @@ func DialSession(
 		}
 		if err != nil {
 			_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
-			return nil, fmt.Errorf("%w: recv msg2: %v", p2pwire.ErrFailClosed, err)
+			return nil, fmt.Errorf("%w: recv msg2: %w", p2pwire.ErrFailClosed, err)
 		}
 		if !isRelay {
 			keys, err = hs.Complete(msg2)
@@ -125,7 +125,7 @@ func AcceptSession(
 	}
 	if err != nil {
 		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
-		return nil, fmt.Errorf("%w: recv msg1: %v", p2pwire.ErrFailClosed, err)
+		return nil, fmt.Errorf("%w: recv msg1: %w", p2pwire.ErrFailClosed, err)
 	}
 	return acceptSessionFromMsg1(ctx, bearer, local, allowedPeers, tier, store, msg1, udpSrc)
 }
@@ -157,7 +157,7 @@ func acceptSessionFromMsg1(
 	}
 	if err := bearer.SendFrame(ctx, msg2); err != nil {
 		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
-		return nil, fmt.Errorf("%w: send msg2: %v", p2pwire.ErrFailClosed, err)
+		return nil, fmt.Errorf("%w: send msg2: %w", p2pwire.ErrFailClosed, err)
 	}
 	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
 		udp.activateSessionSendTags(keys.DemuxRoot, false)
@@ -183,7 +183,7 @@ func (e *Endpoint) SendEncrypted(ctx context.Context, streamClass, kind uint8, p
 	}
 	if err := e.Bearer.SendFrame(ctx, frame); err != nil {
 		_ = e.Policy.ApplyAutomatic(p2pwire.EventNetworkDrop)
-		return fmt.Errorf("%w: %v", p2pwire.ErrFailClosed, err)
+		return fmt.Errorf("%w: %w", p2pwire.ErrFailClosed, err)
 	}
 	return nil
 }
@@ -203,7 +203,7 @@ func (e *Endpoint) RecvEncrypted(ctx context.Context) (*p2pcrypto.DecodedFrame, 
 		}
 		if err != nil {
 			_ = e.Policy.ApplyAutomatic(p2pwire.EventNetworkDrop)
-			return nil, fmt.Errorf("%w: %v", p2pwire.ErrFailClosed, err)
+			return nil, fmt.Errorf("%w: %w", p2pwire.ErrFailClosed, err)
 		}
 		dec, err := e.Session.Open(raw)
 		if err != nil {
@@ -478,7 +478,7 @@ func (e *Endpoint) SendPromptAndRecvInteractive(
 		return "", err
 	}
 	if err := e.SendEncrypted(ctx, p2pwire.StreamInteractive, p2pcrypto.FrameKindData, raw); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", ErrPromptNotSent, err)
 	}
 	for {
 		dec, err := e.RecvEncrypted(ctx)
@@ -492,6 +492,12 @@ func (e *Endpoint) SendPromptAndRecvInteractive(
 		if err := p2pwire.VerifyPeerRecord(rec, e.RemotePub.SignPub); err != nil {
 			return "", err
 		}
+		// Discard stale frames belonging to a previous timed-out or canceled turn
+		// so a surviving connection stays cleanly synchronized across turns.
+		if (rec.SessionID != "" && rec.SessionID != prompt.SessionID) ||
+			(rec.TurnNonce != "" && rec.TurnNonce != prompt.TurnNonce) {
+			continue
+		}
 		switch rec.Kind {
 		case "stream_delta":
 			var d struct {
@@ -501,9 +507,6 @@ func (e *Endpoint) SendPromptAndRecvInteractive(
 				onDelta(d.Delta)
 			}
 		case "ask":
-			if rec.SessionID != prompt.SessionID || rec.TurnNonce != prompt.TurnNonce {
-				continue
-			}
 			var ask p2pwire.AskPayload
 			if err := json.Unmarshal(rec.Body, &ask); err != nil || strings.TrimSpace(ask.RequestID) == "" {
 				return "", p2pwire.ErrInvalidEnvelope

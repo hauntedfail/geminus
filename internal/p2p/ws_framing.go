@@ -37,11 +37,38 @@ var (
 )
 
 type wsConn struct {
-	conn   net.Conn
-	br     *bufio.Reader
-	rmu    sync.Mutex
-	wmu    sync.Mutex
-	client bool
+	conn         net.Conn
+	br           *bufio.Reader
+	rmu          sync.Mutex
+	wmu          sync.Mutex
+	client       bool
+	lastActivity atomic.Int64
+	readTimeout  atomic.Int64
+}
+
+func newWSConn(conn net.Conn, br *bufio.Reader, client bool) *wsConn {
+	c := &wsConn{conn: conn, br: br, client: client}
+	c.touch()
+	return c
+}
+
+func (c *wsConn) touch() {
+	c.lastActivity.Store(time.Now().UnixNano())
+}
+
+func (c *wsConn) LastActivity() time.Time {
+	ns := c.lastActivity.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+func (c *wsConn) SetReadTimeout(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	c.readTimeout.Store(int64(d))
 }
 
 func computeWSAccept(key string) string {
@@ -215,7 +242,7 @@ func dialWSContext(ctx context.Context, rawURL string, tlsCfg *tls.Config, pinne
 		}
 		return nil, ErrClosed
 	}
-	return &wsConn{conn: conn, br: br, client: true}, nil
+	return newWSConn(conn, br, true), nil
 }
 
 // upgradeWS upgrades an inbound HTTP/1.1 request to RFC 6455 WebSocket.
@@ -251,7 +278,7 @@ func upgradeWS(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 		_ = conn.Close()
 		return nil, err
 	}
-	return &wsConn{conn: conn, br: rw.Reader, client: false}, nil
+	return newWSConn(conn, rw.Reader, false), nil
 }
 
 func (c *wsConn) WriteBinary(payload []byte) error {
@@ -380,6 +407,9 @@ func (c *wsConn) ReadBinary() ([]byte, error) {
 	defer c.rmu.Unlock()
 
 	for {
+		if rd := time.Duration(c.readTimeout.Load()); rd > 0 {
+			_ = c.conn.SetReadDeadline(time.Now().Add(rd))
+		}
 		var hdr [2]byte
 		if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
 			return nil, err
@@ -424,11 +454,14 @@ func (c *wsConn) ReadBinary() ([]byte, error) {
 				data[i] ^= mask[i&3]
 			}
 		}
+		c.touch()
 		switch op {
 		case wsOpBinary:
 			return data, nil
 		case wsOpPing:
-			_ = c.writeFrame(wsOpPong, data)
+			pongCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = c.writeFrameContext(pongCtx, wsOpPong, data)
+			cancel()
 		case wsOpPong:
 			continue
 		case wsOpClose:

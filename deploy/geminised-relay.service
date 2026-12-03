@@ -7,7 +7,7 @@ Description=geminised End-to-End (P2P) blind encrypted WebSocket relay
 After=network-online.target
 
 [Service]
-ExecStart=%h/.local/bin/geminised relay --http 127.0.0.1:8652 --path /geminise/relay
+ExecStart=%h/.local/bin/geminised relay --listen 127.0.0.1:8652 --path /geminise/relay
 Restart=always
 RestartSec=2
 NoNewPrivileges=true

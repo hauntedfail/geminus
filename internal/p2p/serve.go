@@ -3,7 +3,9 @@ package p2p
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hauntedfail/geminus/internal/p2pcrypto"
@@ -20,9 +23,10 @@ import (
 const (
 	msg1ReplayCapacity      = 1024
 	maxConcurrentSessions   = 32
-	sessionTurnQueueDepth   = 16
+	sessionTurnQueueDepth   = 32
 	relayReconnectMinDelay  = 250 * time.Millisecond
 	relayReconnectMaxDelay  = 5 * time.Second
+	relayHealthyResetWindow = 5 * time.Second
 )
 
 // msg1ReplayGuard tracks recent SHA-256 digests of accepted Noise_IK msg1
@@ -73,10 +77,12 @@ func (g *msg1ReplayGuard) Record(msg1 []byte) {
 }
 
 type managedSession struct {
-	ep      *Endpoint
-	queue   chan *p2pcrypto.DecodedFrame
-	answers chan *p2pcrypto.DecodedFrame
-	cancel  context.CancelFunc
+	ep          *Endpoint
+	queue       chan *p2pcrypto.DecodedFrame
+	answers     chan *p2pcrypto.DecodedFrame
+	cancel      context.CancelFunc
+	activeTurns atomic.Int32
+	dead        atomic.Bool
 }
 
 func isAnswerFrame(payload []byte) bool {
@@ -128,7 +134,9 @@ func serveSharedBearerSessionsInteractive(
 	if isUDP {
 		udp.ResetHandshakeTags()
 	}
-	sessCtx, sessCancel := context.WithCancel(ctx)
+	loopCtx, loopCancel := context.WithCancel(ctx)
+	defer loopCancel()
+	sessCtx, sessCancel := context.WithCancel(loopCtx)
 	var workers sync.WaitGroup
 	var sessions []*managedSession
 	fatalErrCh := make(chan error, 1)
@@ -153,6 +161,7 @@ func serveSharedBearerSessionsInteractive(
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
+			defer ms.dead.Store(true)
 			for {
 				select {
 				case <-epCtx.Done():
@@ -161,18 +170,55 @@ func serveSharedBearerSessionsInteractive(
 					if dec == nil {
 						return
 					}
+					ms.activeTurns.Add(1)
 					turnErr := ms.ep.serveDecodedTurnInteractive(epCtx, dec, ownerPubs, p2pcrypto.DefaultCoalesceWindow, emitCover, ms.answers, handler)
+					ms.activeTurns.Add(-1)
 					if turnErr != nil && epCtx.Err() == nil && (errors.Is(turnErr, p2pwire.ErrFailClosed) || errors.Is(turnErr, ErrClosed)) {
 						select {
 						case fatalErrCh <- turnErr:
 						default:
 						}
+						// Unblock bearer.RecvFrame immediately so the outer relay
+						// loop reconnects instead of waiting on a half-open socket.
+						loopCancel()
+						_ = bearer.Close()
 						return
 					}
 				}
 			}
 		}()
 		return ms
+	}
+
+	reapDeadSessions := func() {
+		live := sessions[:0]
+		for _, ms := range sessions {
+			if ms.dead.Load() {
+				ms.cancel()
+				continue
+			}
+			live = append(live, ms)
+		}
+		sessions = live
+	}
+
+	evictSession := func() {
+		reapDeadSessions()
+		if len(sessions) < maxConcurrentSessions {
+			return
+		}
+		// Prefer evicting the oldest idle session before interrupting an active turn.
+		victim := 0
+		for i, ms := range sessions {
+			if ms.activeTurns.Load() == 0 {
+				victim = i
+				break
+			}
+		}
+		sessions[victim].cancel()
+		copy(sessions[victim:], sessions[victim+1:])
+		sessions[len(sessions)-1] = nil
+		sessions = sessions[:len(sessions)-1]
 	}
 
 	for {
@@ -185,11 +231,16 @@ func serveSharedBearerSessionsInteractive(
 		var udpSrc *net.UDPAddr
 		var err error
 		if isUDP {
-			raw, udpSrc, err = udp.recvFrameWithAddr(ctx)
+			raw, udpSrc, err = udp.recvFrameWithAddr(loopCtx)
 		} else {
-			raw, err = bearer.RecvFrame(ctx)
+			raw, err = bearer.RecvFrame(loopCtx)
 		}
 		if err != nil {
+			select {
+			case fatalErr := <-fatalErrCh:
+				return fatalErr
+			default:
+			}
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -257,8 +308,7 @@ func serveSharedBearerSessionsInteractive(
 			}
 			sessions = sessions[:0]
 		} else if len(sessions) >= maxConcurrentSessions {
-			sessions[0].cancel()
-			sessions = sessions[1:]
+			evictSession()
 		}
 		sessions = append(sessions, startSession(newEp))
 	}
@@ -315,7 +365,7 @@ func runCLIRelayServeNodeInteractive(
 				// Fail fast on initial misconfiguration/unreachable relay.
 				return err
 			}
-			if !sleepContext(ctx, backoff) {
+			if !sleepContext(ctx, jitterBackoff(backoff)) {
 				return nil
 			}
 			if backoff < relayReconnectMaxDelay {
@@ -327,22 +377,45 @@ func runCLIRelayServeNodeInteractive(
 			continue
 		}
 
-		backoff = relayReconnectMinDelay
 		if !announced {
 			fmt.Fprintf(stdout, "READY RELAY\n")
 			announced = true
 		}
+		connectedAt := time.Now()
 		err = serveSharedBearerSessionsInteractive(ctx, rc, localID, allowedPeers, tier, store, ownerPubs, emitCover, replay, handler)
 		_ = rc.Close()
 		if ctx.Err() != nil {
 			return nil
 		}
+		if time.Since(connectedAt) >= relayHealthyResetWindow {
+			backoff = relayReconnectMinDelay
+		}
 		if err != nil {
-			if !sleepContext(ctx, backoff) {
+			if !sleepContext(ctx, jitterBackoff(backoff)) {
 				return nil
+			}
+			if time.Since(connectedAt) < relayHealthyResetWindow && backoff < relayReconnectMaxDelay {
+				backoff *= 2
+				if backoff > relayReconnectMaxDelay {
+					backoff = relayReconnectMaxDelay
+				}
 			}
 		}
 	}
+}
+
+// jitterBackoff adds 0..25% randomized jitter to d using crypto/rand so
+// simultaneous relay restarts do not trigger synchronized reconnect storms.
+func jitterBackoff(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return d
+	}
+	extra := time.Duration(binary.BigEndian.Uint64(b[:]) % uint64(d/4+1))
+	return d + extra
 }
 
 func sleepContext(ctx context.Context, d time.Duration) bool {

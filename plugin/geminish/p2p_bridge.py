@@ -63,6 +63,7 @@ class ReplayGuard:
         self._state_path = Path(state_path) if state_path else None
         self._lock = threading.Lock()
         self._seen: OrderedDict[tuple[str, str, str], None] = OrderedDict()
+        self._disk_lines = 0
         if self._state_path is not None:
             try:
                 content = self._state_path.read_text(encoding="utf-8")
@@ -72,6 +73,7 @@ class ReplayGuard:
                 line = raw.strip()
                 if not line:
                     continue
+                self._disk_lines += 1
                 rec = json.loads(line)
                 if not isinstance(rec, dict):
                     raise ValueError(f"invalid replay state record at line {lineno}: expected JSON object")
@@ -79,11 +81,31 @@ class ReplayGuard:
                 if not all(key):
                     raise ValueError(f"invalid replay state record at line {lineno}: missing p/s/n fields")
                 self._remember(key)
+            if self._disk_lines > self._max_entries * 2:
+                self._compact_locked()
 
     def _remember(self, key: tuple[str, str, str]) -> None:
         self._seen[key] = None
         while len(self._seen) > self._max_entries:
             self._seen.popitem(last=False)
+
+    def _compact_locked(self) -> None:
+        if self._state_path is None:
+            return
+        self._state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._state_path.with_name(f".{self._state_path.name}.{os.getpid()}.tmp")
+        payload = "".join(
+            json.dumps({"p": k[0], "s": k[1], "n": k[2]}, separators=(",", ":")) + "\n"
+            for k in self._seen.keys()
+        ).encode("utf-8")
+        fd = os.open(str(tmp_path), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(str(tmp_path), str(self._state_path))
+        self._disk_lines = len(self._seen)
 
     def check_and_mark(self, target_peer_hex: str, session_id: str, turn_nonce: str) -> bool:
         """Return True and record the tuple if fresh; return False on replay."""
@@ -100,6 +122,9 @@ class ReplayGuard:
                     os.write(fd, line.encode("utf-8"))
                 finally:
                     os.close(fd)
+                self._disk_lines += 1
+                if self._disk_lines > self._max_entries * 2:
+                    self._compact_locked()
             return True
 
     def clear(self) -> None:
@@ -404,12 +429,12 @@ def serve_stdio(
     except (OSError, ValueError) as exc:
         print(f"geminish p2p-exec: failed to load replay state: {exc}", file=sys.stderr)
         return 2
-    native_sessions: dict[str, str] = {}
+    native_sessions: OrderedDict[str, str] = OrderedDict()
     resident_sessions: dict[str, Any] = {}
     write_lock = threading.Lock()
     ask_lock = threading.Lock()
     pending_asks: dict[str, dict[str, Any]] = {}
-    prompt_queue: queue.Queue[tuple[str | None, str | None]] = queue.Queue()
+    prompt_queue: queue.Queue[tuple[str | None, str | None]] = queue.Queue(maxsize=64)
     stdin_closed = threading.Event()
 
     def write_line(obj: dict[str, Any]) -> None:
@@ -507,6 +532,8 @@ def serve_stdio(
                 native_sessions=native_sessions, resident_sessions=resident_sessions,
                 timeout=timeout, clock=clock,
             )
+            while len(native_sessions) > 1024:
+                native_sessions.popitem(last=False)
             write_line({k: v for k, v in res.items() if k != "deltas"})
     finally:
         for res_obj in list(resident_sessions.values()):

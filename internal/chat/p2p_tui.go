@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/p2p"
 	"github.com/hauntedfail/geminus/internal/p2pwire"
 	"github.com/hauntedfail/geminus/internal/version"
 )
@@ -27,6 +26,7 @@ type p2pLiveAskReply struct {
 type p2pLiveTurnEvent struct {
 	turnID   uint64
 	delta    string
+	status   string
 	ask      *p2pwire.AskPayload
 	askReply chan p2pLiveAskReply
 	done     bool
@@ -152,7 +152,7 @@ func startP2PLive(
 // (0, "", false) if stdin/stdout cannot host the full-screen console.
 func runP2PLive(
 	ctx context.Context,
-	ep *p2p.Endpoint,
+	conn *p2pConnector,
 	ownerPriv ed25519.PrivateKey,
 	cfg p2pConfig,
 	tier p2pwire.TransportMode,
@@ -167,6 +167,7 @@ func runP2PLive(
 	}
 	defer stop()
 
+	ep := conn.Endpoint()
 	fp := ep.RemotePub.Fingerprint()
 	peerShort := hex.EncodeToString(fp[:8])
 	tierLabel := p2pTierLabel(tier)
@@ -292,7 +293,7 @@ func runP2PLive(
 
 		go func(id uint64, c context.Context, cancel context.CancelFunc, env p2pwire.PromptEnvelope) {
 			defer cancel()
-			reply, err := ep.SendPromptAndRecvInteractive(c, ownerPriv, env, func(delta string) {
+			reply, err := conn.SendTurn(c, ownerPriv, env, func(delta string) {
 				if delta == "" {
 					return
 				}
@@ -317,6 +318,14 @@ func runP2PLive(
 					return "deny", askCtx.Err()
 				case <-runCtx.Done():
 					return "deny", runCtx.Err()
+				}
+			}, func(status string) {
+				if status == "" {
+					return
+				}
+				select {
+				case turnEvents <- p2pLiveTurnEvent{turnID: id, status: status}:
+				case <-runCtx.Done():
 				}
 			})
 			select {
@@ -435,6 +444,11 @@ func runP2PLive(
 				syncView()
 				continue
 			}
+			if ev.status != "" {
+				pr.line(pr.accent("◆ ") + sanitize(ev.status))
+				syncView()
+				continue
+			}
 			if !ev.done {
 				activeStreamed.WriteString(ev.delta)
 				if rendered := renderChunk(ev.delta, false); rendered != "" {
@@ -497,7 +511,7 @@ func runP2PLive(
 			echoUserLine(line)
 
 			switchPeer, handled := handleP2PLiveCommand(
-				runCtx, lv, pr, ep, ownerPub, &cfg, tierLabel, peerShort,
+				runCtx, lv, pr, conn, ownerPub, &cfg, tierLabel, peerShort,
 				&sessionID, store, ota, turnTimeout, turns, line,
 			)
 			if switchPeer != "" {
