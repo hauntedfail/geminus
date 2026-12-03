@@ -761,7 +761,7 @@ def run_prompt(harness: Harness, binary: str, session: str, native: str | None, 
     if sys.platform == "win32":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     # The owner's environment: a program started through `env node` needs the owner's PATH too.
-    env = dict(shell_env() if environ is None else environ, PYTHONIOENCODING="utf-8")
+    env = dict(shell_env() if environ is None else environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     try:
         proc = popen(command, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env=env, **kwargs)

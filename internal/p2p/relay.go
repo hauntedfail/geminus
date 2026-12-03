@@ -22,6 +22,7 @@ const (
 
 	RelaySlotSize               = 32
 	maxSlotQueueLen             = 64
+	maxSlotSubscribers          = 32
 	defaultMaxRelaySlots        = 4096
 	defaultMaxRelayPendingBytes = 16 << 20 // 16 MiB relay-wide cap
 	defaultIdleSlotTTL          = 2 * time.Minute
@@ -42,7 +43,7 @@ type RelayObserver func(remoteAddr string, opcode byte, slot [RelaySlotSize]byte
 // idle cleanup share one lock without detached-slot races (#13) and all network
 // writes execute outside the lock via one ordered writer goroutine (#17).
 type slotChannel struct {
-	sub           *wsConn
+	subs          []*wsConn
 	pending       [][]byte
 	pendingBytes  int
 	inFlight      int
@@ -143,7 +144,7 @@ func (s *BlindRelayServer) evictExpiredLocked(now time.Time) int {
 	}
 	evicted := 0
 	for k, sc := range s.slots {
-		if sc.sub == nil && !sc.writerRunning && now.Sub(sc.lastActivity) >= ttl {
+		if len(sc.subs) == 0 && !sc.writerRunning && now.Sub(sc.lastActivity) >= ttl {
 			s.totalPendingBytes -= sc.pendingBytes
 			if s.totalPendingBytes < 0 {
 				s.totalPendingBytes = 0
@@ -251,13 +252,39 @@ func (s *BlindRelayServer) subscribe(slot [RelaySlotSize]byte, ws *wsConn) bool 
 		sc = &slotChannel{lastActivity: now}
 		s.slots[slot] = sc
 	}
-	sc.sub = ws
+	already := false
+	for _, existing := range sc.subs {
+		if existing == ws {
+			already = true
+			break
+		}
+	}
+	if !already {
+		if len(sc.subs) >= maxSlotSubscribers {
+			sc.subs = append(sc.subs[1:], ws)
+		} else {
+			sc.subs = append(sc.subs, ws)
+		}
+	}
 	sc.lastActivity = now
 	if len(sc.pending) > 0 && !sc.writerRunning {
 		sc.writerRunning = true
 		go s.runSlotWriter(slot, sc)
 	}
 	return true
+}
+
+func removeSubLocked(subs []*wsConn, target *wsConn) []*wsConn {
+	out := subs[:0]
+	for _, sub := range subs {
+		if sub != target {
+			out = append(out, sub)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (s *BlindRelayServer) unsubscribe(slot [RelaySlotSize]byte, ws *wsConn) {
@@ -268,11 +295,12 @@ func (s *BlindRelayServer) unsubscribe(slot [RelaySlotSize]byte, ws *wsConn) {
 	if sc == nil {
 		return
 	}
-	if sc.sub == ws {
-		sc.sub = nil
+	before := len(sc.subs)
+	sc.subs = removeSubLocked(sc.subs, ws)
+	if len(sc.subs) != before {
 		sc.lastActivity = s.now()
 	}
-	if sc.sub == nil && len(sc.pending) == 0 && !sc.writerRunning {
+	if len(sc.subs) == 0 && len(sc.pending) == 0 && !sc.writerRunning {
 		delete(s.slots, slot)
 	}
 }
@@ -297,7 +325,7 @@ func (s *BlindRelayServer) publish(slot [RelaySlotSize]byte, payload []byte) boo
 
 	if len(sc.pending)+sc.inFlight >= s.maxSlotPendingFrames() ||
 		s.totalPendingBytes+len(payload) > s.maxTotalPendingBytes() {
-		if created && sc.sub == nil && len(sc.pending) == 0 && !sc.writerRunning {
+		if created && len(sc.subs) == 0 && len(sc.pending) == 0 && !sc.writerRunning {
 			delete(s.slots, slot)
 		}
 		return false
@@ -308,7 +336,7 @@ func (s *BlindRelayServer) publish(slot [RelaySlotSize]byte, payload []byte) boo
 	s.totalPendingBytes += len(payload)
 	sc.lastActivity = now
 
-	if sc.sub != nil && !sc.writerRunning {
+	if len(sc.subs) > 0 && !sc.writerRunning {
 		sc.writerRunning = true
 		go s.runSlotWriter(slot, sc)
 	}
@@ -316,22 +344,23 @@ func (s *BlindRelayServer) publish(slot [RelaySlotSize]byte, payload []byte) boo
 }
 
 // runSlotWriter drains queued pending frames and live frames strictly in FIFO
-// order for a single slot, performing all WebSocket writes outside s.mu (#17).
-// In-flight frame bytes remain charged against pendingBytes and totalPendingBytes
-// until delivery succeeds (#09), and any frame whose write fails before delivery
-// is restored to the front of the queue for a replacement subscriber (#13).
+// order for a single slot, fanning out to every active subscriber without
+// holding s.mu during network writes (#17). In-flight frame bytes remain
+// charged against pendingBytes and totalPendingBytes until at least one
+// subscriber receives the frame (#09); if every subscriber fails before
+// delivery, the frame is restored to the front of the queue (#13).
 func (s *BlindRelayServer) runSlotWriter(slot [RelaySlotSize]byte, sc *slotChannel) {
 	for {
 		s.mu.Lock()
-		if sc.sub == nil || len(sc.pending) == 0 {
+		if len(sc.subs) == 0 || len(sc.pending) == 0 {
 			sc.writerRunning = false
-			if sc.sub == nil && len(sc.pending) == 0 && s.slots[slot] == sc {
+			if len(sc.subs) == 0 && len(sc.pending) == 0 && s.slots[slot] == sc {
 				delete(s.slots, slot)
 			}
 			s.mu.Unlock()
 			return
 		}
-		sub := sc.sub
+		targets := append([]*wsConn(nil), sc.subs...)
 		frame := sc.pending[0]
 		sc.pending[0] = nil
 		sc.pending = sc.pending[1:]
@@ -342,21 +371,31 @@ func (s *BlindRelayServer) runSlotWriter(slot [RelaySlotSize]byte, sc *slotChann
 		sc.lastActivity = s.now()
 		s.mu.Unlock()
 
-		if err := sub.WriteBinary(frame); err != nil {
-			_ = sub.Close()
-			s.mu.Lock()
-			sc.inFlight = 0
-			if sc.sub == sub {
-				sc.sub = nil
-				sc.lastActivity = s.now()
+		delivered := 0
+		var failed []*wsConn
+		for _, sub := range targets {
+			if err := sub.WriteBinary(frame); err != nil {
+				_ = sub.Close()
+				failed = append(failed, sub)
+			} else {
+				delivered++
 			}
+		}
+
+		s.mu.Lock()
+		sc.inFlight = 0
+		for _, bad := range failed {
+			sc.subs = removeSubLocked(sc.subs, bad)
+		}
+		if delivered == 0 {
 			// Restore undelivered frame to the front of the queue; its byte count
 			// stayed charged while in flight.
 			restored := make([][]byte, 1+len(sc.pending))
 			restored[0] = frame
 			copy(restored[1:], sc.pending)
 			sc.pending = restored
-			if sc.sub == nil {
+			sc.lastActivity = s.now()
+			if len(sc.subs) == 0 {
 				sc.writerRunning = false
 				s.mu.Unlock()
 				return
@@ -365,8 +404,6 @@ func (s *BlindRelayServer) runSlotWriter(slot [RelaySlotSize]byte, sc *slotChann
 			continue
 		}
 
-		s.mu.Lock()
-		sc.inFlight = 0
 		sc.pendingBytes -= len(frame)
 		s.totalPendingBytes -= len(frame)
 		if sc.pendingBytes < 0 {

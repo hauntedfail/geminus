@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/hauntedfail/geminus/internal/p2pcrypto"
@@ -16,6 +17,8 @@ import (
 
 const (
 	msg1ReplayCapacity      = 1024
+	maxConcurrentSessions   = 32
+	sessionTurnQueueDepth   = 16
 	relayReconnectMinDelay  = 250 * time.Millisecond
 	relayReconnectMaxDelay  = 5 * time.Second
 )
@@ -67,11 +70,17 @@ func (g *msg1ReplayGuard) Record(msg1 []byte) {
 	g.order = append(g.order, sum)
 }
 
+type managedSession struct {
+	ep     *Endpoint
+	queue  chan *p2pcrypto.DecodedFrame
+	cancel context.CancelFunc
+}
+
 // serveSharedBearerSessions runs a persistent --serve responder loop over a
-// shared FrameConn (blind WSS relay or direct UDP). Unlike a one-shot session,
-// it seamlessly accepts a fresh, non-replayed, allowlist-authenticated Noise_IK
-// msg1 whenever a client reconnects (even after an abrupt Ctrl-C or drop),
-// without crashing the daemon or losing the new msg1.
+// shared FrameConn (blind WSS relay or direct UDP). Unlike a single-session
+// loop, it maintains up to maxConcurrentSessions authenticated Noise_IK
+// sessions concurrently so multiple terminals can talk to the same peer at the
+// same time without stealing each other's slot or dropping in-flight turns.
 func serveSharedBearerSessions(
 	ctx context.Context,
 	bearer FrameConn,
@@ -88,9 +97,58 @@ func serveSharedBearerSessions(
 	if isUDP {
 		udp.ResetHandshakeTags()
 	}
-	var ep *Endpoint
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	var sessions []*managedSession
+	fatalErrCh := make(chan error, 1)
+
+	closeAll := func() {
+		sessCancel()
+		for _, ms := range sessions {
+			ms.cancel()
+		}
+		workers.Wait()
+	}
+	defer closeAll()
+
+	startSession := func(ep *Endpoint) *managedSession {
+		epCtx, epCancel := context.WithCancel(sessCtx)
+		ms := &managedSession{
+			ep:     ep,
+			queue:  make(chan *p2pcrypto.DecodedFrame, sessionTurnQueueDepth),
+			cancel: epCancel,
+		}
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for {
+				select {
+				case <-epCtx.Done():
+					return
+				case dec := <-ms.queue:
+					if dec == nil {
+						return
+					}
+					turnErr := ms.ep.serveDecodedTurn(epCtx, dec, ownerPubs, p2pcrypto.DefaultCoalesceWindow, emitCover, handler)
+					if turnErr != nil && epCtx.Err() == nil && (errors.Is(turnErr, p2pwire.ErrFailClosed) || errors.Is(turnErr, ErrClosed)) {
+						select {
+						case fatalErrCh <- turnErr:
+						default:
+						}
+						return
+					}
+				}
+			}
+		}()
+		return ms
+	}
 
 	for {
+		select {
+		case fatalErr := <-fatalErrCh:
+			return fatalErr
+		default:
+		}
 		var raw []byte
 		var udpSrc *net.UDPAddr
 		var err error
@@ -106,34 +164,41 @@ func serveSharedBearerSessions(
 			return err
 		}
 
-		if ep != nil {
-			dec, openErr := ep.Session.Open(raw)
+		matched := false
+		replayed := false
+		for i := len(sessions) - 1; i >= 0; i-- {
+			ms := sessions[i]
+			dec, openErr := ms.ep.Session.Open(raw)
 			if openErr == nil {
+				matched = true
+				// Move matched session to MRU tail.
+				if i != len(sessions)-1 {
+					copy(sessions[i:], sessions[i+1:])
+					sessions[len(sessions)-1] = ms
+				}
 				if isUDP {
 					udp.commitRemoteAddr(udpSrc)
 				}
-				if dec.Kind == p2pcrypto.FrameKindCover {
-					continue
-				}
-				if turnErr := ep.serveDecodedTurn(ctx, dec, ownerPubs, p2pcrypto.DefaultCoalesceWindow, emitCover, handler); turnErr != nil {
-					if ctx.Err() != nil {
-						return nil
+				if dec.Kind != p2pcrypto.FrameKindCover {
+					select {
+					case ms.queue <- dec:
+					default:
+						// Session queue saturated; drop oldest backpressure gracefully.
 					}
-					if errors.Is(turnErr, p2pwire.ErrFailClosed) || errors.Is(turnErr, ErrClosed) {
-						return turnErr
-					}
-					// Non-fatal prompt/envelope error (e.g. rejected signature); keep serving.
 				}
-				continue
+				break
 			}
-			// Never allow replayed ratchet frames or epoch rollbacks to trigger re-handshake.
 			if errors.Is(openErr, p2pcrypto.ErrReplayDetected) || errors.Is(openErr, p2pcrypto.ErrEpochRollback) {
-				continue
+				replayed = true
+				break
 			}
 		}
+		if matched || replayed {
+			continue
+		}
 
-		// Either no active session yet, or an incoming frame did not open under the
-		// current session: try authenticating it as a fresh Noise_IK msg1.
+		// Incoming frame did not match any active session: try authenticating
+		// it as a fresh, non-replayed, allowlist-authenticated Noise_IK msg1.
 		if replay.Seen(raw) {
 			continue
 		}
@@ -145,11 +210,21 @@ func serveSharedBearerSessions(
 			if errors.Is(hsErr, p2pwire.ErrFailClosed) || errors.Is(hsErr, ErrClosed) {
 				return hsErr
 			}
-			// Invalid, tampered, or unauthorized frame: discard silently and preserve live session.
+			// Invalid, tampered, or unauthorized frame: discard silently and preserve live sessions.
 			continue
 		}
 		replay.Record(raw)
-		ep = newEp
+		if isUDP {
+			// Direct UDP binds one active session BTP tag stream per socket.
+			for _, old := range sessions {
+				old.cancel()
+			}
+			sessions = sessions[:0]
+		} else if len(sessions) >= maxConcurrentSessions {
+			sessions[0].cancel()
+			sessions = sessions[1:]
+		}
+		sessions = append(sessions, startSession(newEp))
 	}
 }
 

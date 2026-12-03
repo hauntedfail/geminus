@@ -342,7 +342,7 @@ func isGeminusCommand(line string) bool {
 	}
 	cmd, _, _ := strings.Cut(line, " ")
 	switch cmd {
-	case "/help", "/status", "/persona", "/personas", "/harness", "/new", "/cwd",
+	case "/help", "/status", "/proof", "/persona", "/personas", "/harness", "/runtime", "/new", "/cwd",
 		"/sessions", "/resume", "/default", "/config", "/post-human", "/posthuman", "/helix",
 		"/clawd", "/notify", "/ui", "/update", "/model", "/effort", "/mode", "/ask", "/quit", "/exit":
 		return true

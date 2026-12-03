@@ -140,9 +140,9 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 	}
 
-	var worker *bridgeWorker
+	var worker *bridgeWorkerPool
 	if *bridgeCmd != "" {
-		worker, err = newBridgeWorker(*bridgeCmd, hex.EncodeToString(localID.SignPub), hex.EncodeToString(ownerPubBytes), *storeDir)
+		worker, err = newBridgeWorkerPool(*bridgeCmd, hex.EncodeToString(localID.SignPub), hex.EncodeToString(ownerPubBytes), *storeDir)
 		if err != nil {
 			return err
 		}

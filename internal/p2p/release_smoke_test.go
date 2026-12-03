@@ -254,4 +254,38 @@ func TestCompiledReleaseBinaryE2ESmoke(t *testing.T) {
 	if !strings.Contains(out2, "TURN_TWO_AFTER_RECONNECT") {
 		t.Fatalf("turn 2 after immediate reconnect failed, stdout:\n%s", out2)
 	}
+
+	// Turn 3: TWO concurrent terminals connected simultaneously to the SAME peer
+	// over the SAME blind relay slot must BOTH succeed without stealing slots.
+	type res struct {
+		out string
+		err error
+	}
+	chA := make(chan res, 1)
+	chB := make(chan res, 1)
+	runConcurrent := func(prompt string, ch chan<- res) {
+		c := exec.CommandContext(ctx, geminusBin, "sibyl", "--no-ota")
+		c.Env = append(os.Environ(), "HOME="+home, "HERMES_HOME="+home)
+		c.Stdin = strings.NewReader(prompt + "\n/quit\n")
+		var ob, eb bytes.Buffer
+		c.Stdout, c.Stderr = &ob, &eb
+		err := c.Run()
+		if err != nil {
+			ch <- res{out: ob.String() + "\nSTDERR:" + eb.String(), err: err}
+			return
+		}
+		ch <- res{out: ob.String()}
+	}
+	go runConcurrent("CONCURRENT_TAB_ALPHA", chA)
+	go runConcurrent("CONCURRENT_TAB_BETA", chB)
+	rA, rB := <-chA, <-chB
+	if rA.err != nil || !strings.Contains(rA.out, "CONCURRENT_TAB_ALPHA") {
+		t.Fatalf("concurrent tab A failed: err=%v out=%s", rA.err, rA.out)
+	}
+	if rB.err != nil || !strings.Contains(rB.out, "CONCURRENT_TAB_BETA") {
+		t.Fatalf("concurrent tab B failed: err=%v out=%s", rB.err, rB.out)
+	}
+	if strings.Contains(rA.out, "CONCURRENT_TAB_BETA") || strings.Contains(rB.out, "CONCURRENT_TAB_ALPHA") {
+		t.Fatalf("cross-session output leakage between concurrent tabs:\nA=%s\nB=%s", rA.out, rB.out)
+	}
 }

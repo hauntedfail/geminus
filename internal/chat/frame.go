@@ -107,6 +107,7 @@ var slashCommands = []struct{ name, args, what string }{
 	{"/sessions", "", "list your conversations"},
 	{"/resume", "[ID|N]", "reopen a conversation"},
 	{"/ask", "", "reopen the pending permission question"},
+	{"/proof", "", "show live P2P cryptographic proof"},
 	{"/status", "", "show where things stand"},
 	{"/update", "[auto on|off]", "install the latest geminus, or toggle auto-update"},
 	{"/config", "", "interactive settings menu"},

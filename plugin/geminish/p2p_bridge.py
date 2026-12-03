@@ -321,6 +321,13 @@ def serve_stdio(
         return 2
 
     inp, out = (sys.stdin if stdin is None else stdin), (sys.stdout if stdout is None else stdout)
+    for is_default, stream in ((stdin is None, inp), (stdout is None, out)):
+        reconf = getattr(stream, "reconfigure", None) if is_default else None
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     try:
         guard = ReplayGuard(state_path=replay_state_path)
     except (OSError, ValueError) as exc:

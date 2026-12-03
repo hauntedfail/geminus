@@ -50,6 +50,10 @@ type p2pConfig struct {
 	model       string
 	effort      string
 	mode        string
+	postHuman   bool
+	clawd       bool
+	knownPeers  []string
+	saveUI      func(postHuman, clawd *bool) error
 	timeout     time.Duration
 	turnTimeout time.Duration
 }
@@ -265,17 +269,18 @@ func runP2PChat(ctx context.Context, args []string, in io.Reader, out, errw io.W
 	if err != nil {
 		return 2
 	}
-	return runP2PWithConfig(ctx, cfg, nil, in, out, errw)
+	code, _ := runP2PWithConfig(ctx, cfg, nil, in, out, errw)
+	return code
 }
 
-func runP2PWithConfig(ctx context.Context, cfg p2pConfig, ota p2pOTA, in io.Reader, out, errw io.Writer) int {
+func runP2PWithConfig(ctx context.Context, cfg p2pConfig, ota p2pOTA, in io.Reader, out, errw io.Writer) (int, string) {
 	runCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
 
 	tier, err := validateP2PConfig(cfg)
 	if err != nil {
 		fmt.Fprintf(errw, "geminus: p2p: %v\n", err)
-		return 1
+		return 1, ""
 	}
 	if tier == p2pwire.ModeP2PPrivacyTier2 {
 		// Tier 2 (Tor) strictly forbids OTA / clearnet calls (IF-5 / IF-9).
@@ -285,17 +290,17 @@ func runP2PWithConfig(ctx context.Context, cfg p2pConfig, ota p2pOTA, in io.Read
 	localID, err := p2pcrypto.LoadIdentity(cfg.identity)
 	if err != nil {
 		fmt.Fprintf(errw, "geminus: p2p: load identity: %v\n", err)
-		return 1
+		return 1, ""
 	}
 	peerPub, err := p2p.LoadPeerPublic(cfg.peerPub)
 	if err != nil {
 		fmt.Fprintf(errw, "geminus: p2p: load peer pub: %v\n", err)
-		return 1
+		return 1, ""
 	}
 	ownerPriv, err := p2p.LoadOwnerPrivateKey(cfg.ownerKey)
 	if err != nil {
 		fmt.Fprintf(errw, "geminus: p2p: load owner key: %v\n", err)
-		return 1
+		return 1, ""
 	}
 	defer p2pcrypto.Zeroize(ownerPriv)
 
@@ -304,7 +309,7 @@ func runP2PWithConfig(ctx context.Context, cfg p2pConfig, ota p2pOTA, in io.Read
 		store, err = p2p.OpenDerivedLocalStore(cfg.storeDir, localID)
 		if err != nil {
 			fmt.Fprintf(errw, "geminus: p2p: open store: %v\n", err)
-			return 1
+			return 1, ""
 		}
 	}
 
@@ -313,7 +318,7 @@ func runP2PWithConfig(ctx context.Context, cfg p2pConfig, ota p2pOTA, in io.Read
 	if err != nil {
 		hsCancel()
 		fmt.Fprintf(errw, "geminus: p2p: dial bearer: %v\n", err)
-		return 1
+		return 1, ""
 	}
 	defer func() { _ = bearer.Close() }()
 
@@ -325,7 +330,7 @@ func runP2PWithConfig(ctx context.Context, cfg p2pConfig, ota p2pOTA, in io.Read
 		} else {
 			fmt.Fprintf(errw, "geminus: p2p: handshake failed: %v\n", err)
 		}
-		return 1
+		return 1, ""
 	}
 
 	var coverWg sync.WaitGroup
@@ -356,7 +361,10 @@ func runP2PWithConfig(ctx context.Context, cfg p2pConfig, ota p2pOTA, in io.Read
 		coverWg.Wait()
 	}()
 
-	return runP2PLoop(runCtx, ep, ownerPriv, cfg, tier, store, ota, in, out, errw)
+	if code, nextPeer, usedLive := runP2PLive(runCtx, ep, ownerPriv, cfg, tier, store, ota, in, out, errw); usedLive {
+		return code, nextPeer
+	}
+	return runP2PLoop(runCtx, ep, ownerPriv, cfg, tier, store, ota, in, out, errw), ""
 }
 
 func runP2PLoop(

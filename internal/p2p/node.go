@@ -206,6 +206,16 @@ func (e *Endpoint) RecvEncrypted(ctx context.Context) (*p2pcrypto.DecodedFrame, 
 		}
 		dec, err := e.Session.Open(raw)
 		if err != nil {
+			// On a shared blind relay slot, multiple concurrent Noise_IK
+			// sessions for the same peer share the return slot. Frames sealed
+			// under a different session's keys (or another session's msg2)
+			// fail the O(1) session-bound tag check without mutating ratchet
+			// state; skip them while still failing closed on replay/rollback.
+			if _, isRelay := e.Bearer.(*RelayFrameConn); isRelay &&
+				!errors.Is(err, p2pcrypto.ErrReplayDetected) &&
+				!errors.Is(err, p2pcrypto.ErrEpochRollback) {
+				continue
+			}
 			return nil, err
 		}
 		if isUDP {
