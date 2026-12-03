@@ -23,6 +23,8 @@ import (
 
 const (
 	wsGUID        = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	wsOpCont      = 0x0
+	wsOpText      = 0x1
 	wsOpBinary    = 0x2
 	wsOpClose     = 0x8
 	wsOpPing      = 0x9
@@ -262,6 +264,14 @@ func (c *wsConn) WriteBinaryContext(ctx context.Context, payload []byte) error {
 	return c.writeFrameContext(ctx, wsOpBinary, payload)
 }
 
+func (c *wsConn) WriteText(payload []byte) error {
+	return c.writeFrameContext(context.Background(), wsOpText, payload)
+}
+
+func (c *wsConn) WriteTextContext(ctx context.Context, payload []byte) error {
+	return c.writeFrameContext(ctx, wsOpText, payload)
+}
+
 func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
 	return c.writeFrameContext(context.Background(), opcode, payload)
 }
@@ -433,6 +443,86 @@ func (c *wsConn) ReadBinary() ([]byte, error) {
 			continue
 		case wsOpClose:
 			return nil, io.EOF
+		default:
+			return nil, ErrWSProtocol
+		}
+	}
+}
+
+// ReadText reads one complete RFC 6455 text message (handling continuation
+// frames and control ping/pong frames) for text-based protocols such as Nostr.
+func (c *wsConn) ReadText() ([]byte, error) {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+
+	var msg []byte
+	inFrag := false
+	for {
+		var hdr [2]byte
+		if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
+			return nil, err
+		}
+		fin := hdr[0]&0x80 != 0
+		op := hdr[0] & 0x0f
+		masked := hdr[1]&0x80 != 0
+		plen := uint64(hdr[1] & 0x7f)
+
+		switch plen {
+		case 126:
+			var ext [2]byte
+			if _, err := io.ReadFull(c.br, ext[:]); err != nil {
+				return nil, err
+			}
+			plen = uint64(binary.BigEndian.Uint16(ext[:]))
+		case 127:
+			var ext [8]byte
+			if _, err := io.ReadFull(c.br, ext[:]); err != nil {
+				return nil, err
+			}
+			plen = binary.BigEndian.Uint64(ext[:])
+		}
+		if plen > wsMaxPayload || uint64(len(msg))+plen > wsMaxPayload {
+			return nil, ErrOversizedFrame
+		}
+		var mask [4]byte
+		if masked {
+			if _, err := io.ReadFull(c.br, mask[:]); err != nil {
+				return nil, err
+			}
+		}
+		data := make([]byte, plen)
+		if _, err := io.ReadFull(c.br, data); err != nil {
+			return nil, err
+		}
+		if masked {
+			for i := range data {
+				data[i] ^= mask[i&3]
+			}
+		}
+		switch op {
+		case wsOpPing:
+			_ = c.writeFrame(wsOpPong, data)
+		case wsOpPong:
+			continue
+		case wsOpClose:
+			return nil, io.EOF
+		case wsOpText:
+			if inFrag {
+				return nil, ErrWSProtocol
+			}
+			if fin {
+				return data, nil
+			}
+			msg = append(msg[:0], data...)
+			inFrag = true
+		case wsOpCont:
+			if !inFrag {
+				return nil, ErrWSProtocol
+			}
+			msg = append(msg, data...)
+			if fin {
+				return msg, nil
+			}
 		default:
 			return nil, ErrWSProtocol
 		}

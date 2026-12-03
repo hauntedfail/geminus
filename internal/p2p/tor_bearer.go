@@ -32,6 +32,7 @@ var (
 // (ATYP=0x03) so ZERO local DNS queries ever occur (IF-9).
 type SOCKS5FrameConn struct {
 	conn net.Conn
+	kind string
 	rmu  sync.Mutex
 	wmu  sync.Mutex
 }
@@ -139,10 +140,22 @@ func DialSOCKS5(ctx context.Context, proxyAddr, targetHostPort string) (*SOCKS5F
 // WrapStreamFrameConn wraps a plain accepted TCP stream (e.g., behind a local
 // Tor v3 Onion Service HiddenServicePort listener) as a FrameConn.
 func WrapStreamFrameConn(conn net.Conn) *SOCKS5FrameConn {
-	return &SOCKS5FrameConn{conn: conn}
+	return WrapNamedStreamFrameConn(conn, "tor-socks5")
+}
+
+// WrapNamedStreamFrameConn wraps a stream net.Conn as a length-prefixed
+// FrameConn with an explicit bearer label (for example, "tailscale-tsnet").
+func WrapNamedStreamFrameConn(conn net.Conn, kind string) *SOCKS5FrameConn {
+	if strings.TrimSpace(kind) == "" {
+		kind = "stream"
+	}
+	return &SOCKS5FrameConn{conn: conn, kind: kind}
 }
 
 func (s *SOCKS5FrameConn) Kind() string {
+	if s.kind != "" {
+		return s.kind
+	}
 	return "tor-socks5"
 }
 

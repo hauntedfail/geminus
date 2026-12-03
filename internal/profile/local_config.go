@@ -43,25 +43,27 @@ type LocalP2PConfig struct {
 
 // LocalP2PPeer describes how to dial one named peer over P2P.
 type LocalP2PPeer struct {
-	Tier      int    `json:"tier,omitempty"`
-	Identity  string `json:"identity,omitempty"`
-	PeerPub   string `json:"peer_pub,omitempty"`
-	OwnerKey  string `json:"owner_key,omitempty"`
-	UDP       string `json:"udp,omitempty"`
-	Relay     string `json:"relay,omitempty"`
-	Hop1      string `json:"hop1,omitempty"`
-	Hop2      string `json:"hop2,omitempty"`
-	SlotIn    string `json:"slot_in,omitempty"`
-	SlotOut   string `json:"slot_out,omitempty"`
-	TorSOCKS5 string `json:"tor_socks5,omitempty"`
-	Onion     string `json:"onion,omitempty"`
-	StoreDir  string `json:"store_dir,omitempty"`
-	Runtime   string `json:"runtime,omitempty"`
-	CWD       string `json:"cwd,omitempty"`
-	Model     string `json:"model,omitempty"`
-	Effort    string `json:"effort,omitempty"`
-	Mode      string `json:"mode,omitempty"`
-	Cover     *bool  `json:"cover,omitempty"`
+	Tier             int                             `json:"tier,omitempty"`
+	Identity         string                          `json:"identity,omitempty"`
+	PeerPub          string                          `json:"peer_pub,omitempty"`
+	OwnerKey         string                          `json:"owner_key,omitempty"`
+	UDP              string                          `json:"udp,omitempty"`
+	Relay            string                          `json:"relay,omitempty"`
+	Hop1             string                          `json:"hop1,omitempty"`
+	Hop2             string                          `json:"hop2,omitempty"`
+	SlotIn           string                          `json:"slot_in,omitempty"`
+	SlotOut          string                          `json:"slot_out,omitempty"`
+	TorSOCKS5        string                          `json:"tor_socks5,omitempty"`
+	Onion            string                          `json:"onion,omitempty"`
+	DefaultTransport string                          `json:"default_transport,omitempty"`
+	Transports       map[string]TransportRouteConfig `json:"transports,omitempty"`
+	StoreDir         string                          `json:"store_dir,omitempty"`
+	Runtime          string                          `json:"runtime,omitempty"`
+	CWD              string                          `json:"cwd,omitempty"`
+	Model            string                          `json:"model,omitempty"`
+	Effort           string                          `json:"effort,omitempty"`
+	Mode             string                          `json:"mode,omitempty"`
+	Cover            *bool                           `json:"cover,omitempty"`
 }
 
 // LocalConfigPath returns the path to the local geminus settings file.
@@ -249,6 +251,7 @@ func (c LocalConfig) ResolveP2PPeerIn(name, home string) (LocalP2PPeer, bool) {
 	peer.PeerPub = resolvePath(peer.PeerPub, home)
 	peer.OwnerKey = resolvePath(peer.OwnerKey, home)
 	peer.StoreDir = resolvePath(peer.StoreDir, home)
+	resolvePeerTransportPaths(&peer, home)
 	return peer, true
 }
 

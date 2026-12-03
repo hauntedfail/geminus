@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -67,17 +68,62 @@ func (s Source) Build(ctx context.Context, version, dir string) error {
 	src := filepath.Join(work, "source")
 	modcache := filepath.Join(work, "modcache")
 	if err := os.Mkdir(modcache, 0o700); err != nil {
-		return errors.Join(err, os.RemoveAll(work))
+		return errors.Join(err, removeWorkTree(work))
 	}
 	if err := s.checkout(ctx, version, src); err != nil {
-		return errors.Join(err, os.RemoveAll(work))
+		return errors.Join(err, removeWorkTree(work))
 	}
 	err = s.compile(ctx, version, src, dir, modcache)
-	return errors.Join(err, os.RemoveAll(work))
+	return errors.Join(err, removeWorkTree(work))
+}
+
+// hasExternalRequires reports whether go.mod at path declares any external module dependency.
+func hasExternalRequires(goModPath string) (bool, error) {
+	raw, err := os.ReadFile(goModPath)
+	if err != nil {
+		return false, err
+	}
+	inBlock := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if idx := strings.Index(trimmed, "//"); idx >= 0 {
+			trimmed = strings.TrimSpace(trimmed[:idx])
+		}
+		if trimmed == "" {
+			continue
+		}
+		if inBlock {
+			if trimmed == ")" {
+				inBlock = false
+				continue
+			}
+			return true, nil
+		}
+		if strings.HasPrefix(trimmed, "require (") || trimmed == "require(" {
+			inBlock = true
+			continue
+		}
+		if strings.HasPrefix(trimmed, "require ") {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // compile builds every target from the source in src into dir.
 func (s Source) compile(ctx context.Context, version, src, dir, modcache string) error {
+	needsModDownload, err := hasExternalRequires(filepath.Join(src, "go.mod"))
+	if err != nil {
+		return fmt.Errorf("inspect go.mod: %w", err)
+	}
+	if needsModDownload {
+		// Pre-populate the isolated module cache once using go.sum-pinned
+		// readonly verification before running all offline target builds.
+		dlEnv := []string{"GOTOOLCHAIN=local", "GOFLAGS=-mod=readonly", "GOMODCACHE=" + modcache, "GOWORK=off", "GOENV=off", "GOCACHEPROG="}
+		if err := s.run(ctx, src, dlEnv, s.Go, "mod", "download"); err != nil {
+			return fmt.Errorf("download go.sum-verified modules: %w", err)
+		}
+	}
 	ldflags := fmt.Sprintf("-s -w -X %s/internal/version.Version=%s -X %s/internal/updates.releaseKey=%s", module, version, module, s.Key)
 	for _, target := range s.Targets {
 		goos, goarch, _ := strings.Cut(target, "-")
@@ -174,4 +220,21 @@ func (s Source) run(ctx context.Context, dir string, env []string, name string, 
 		text = "…" + strings.ToValidUTF8(text[len(text)-maxSaid:], "")
 	}
 	return fmt.Errorf("%s: %w\n%s", filepath.Base(name), err, text)
+}
+
+// removeWorkTree makes read-only Go module cache entries writable before
+// removing the temporary build workspace.
+func removeWorkTree(work string) error {
+	_ = filepath.WalkDir(work, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(path, 0o700)
+		} else {
+			_ = os.Chmod(path, 0o600)
+		}
+		return nil
+	})
+	return os.RemoveAll(work)
 }

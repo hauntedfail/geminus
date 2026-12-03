@@ -95,6 +95,8 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 	udpListen := fs.String("udp-listen", "", "direct UDP listen addr (e.g. 127.0.0.1:0)")
 	tcpListen := fs.String("tcp-listen", "", "Tier 2 local hidden-service TCP stream listen addr (e.g. 127.0.0.1:0)")
 	relayURL := fs.String("relay", "", "blind WSS relay URL")
+	var listenSpecs multiStringFlag
+	fs.Var(&listenSpecs, "listen", "repeatable pluggable transport listen spec (<driver>:k=v,... or JSON)")
 	slotInHex := fs.String("slot-in", "", "32-byte hex receive slot for relay mode")
 	slotOutHex := fs.String("slot-out", "", "32-byte hex send slot for relay mode")
 	tierNum := fs.Int("tier", 1, "P-CERT privacy tier (1 or 2)")
@@ -114,9 +116,34 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 	if *echoCmd != "" && *bridgeCmd != "" {
 		return errors.New("--exec and --bridge-cmd are mutually exclusive")
 	}
-	tier, normalizedTCP, err := validateNodeTierAndBearer(*tierNum, *udpListen, *tcpListen, *relayURL)
-	if err != nil {
-		return err
+	var tier p2pwire.TransportMode
+	var normalizedTCP string
+	var parsedListeners []TransportSpec
+	if len(listenSpecs) > 0 {
+		if *udpListen != "" || *tcpListen != "" || *relayURL != "" {
+			return errors.New("cannot combine --listen with legacy --udp-listen/--tcp-listen/--relay flags")
+		}
+		switch *tierNum {
+		case 1:
+			tier = p2pwire.ModeP2PPrivacyTier1
+		case 2:
+			tier = p2pwire.ModeP2PPrivacyTier2
+		default:
+			return fmt.Errorf("invalid --tier %d: must be 1 or 2", *tierNum)
+		}
+		for _, raw := range listenSpecs {
+			spec, perr := ParseListenSpec(raw)
+			if perr != nil {
+				return perr
+			}
+			parsedListeners = append(parsedListeners, spec)
+		}
+	} else {
+		var verr error
+		tier, normalizedTCP, verr = validateNodeTierAndBearer(*tierNum, *udpListen, *tcpListen, *relayURL)
+		if verr != nil {
+			return verr
+		}
 	}
 
 	localID, err := p2pcrypto.LoadIdentity(*idPath)
@@ -173,6 +200,9 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 	ownerPubs := []ed25519.PublicKey{ownerPubBytes}
 	allowedPeers := []p2pcrypto.PeerPublic{clientPub}
 
+	if len(parsedListeners) > 0 {
+		return ServeMultiListeners(ctx, parsedListeners, localID, allowedPeers, tier, store, ownerPubs, *emitCover, *connTimeout, handler, stdout)
+	}
 	if *tcpListen != "" {
 		return runCLITCPNode(ctx, normalizedTCP, localID, allowedPeers, tier, store, ownerPubs, *emitCover, *serveLoop, *connTimeout, handler, stdout)
 	}

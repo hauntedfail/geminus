@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"strings"
 	"sync"
 	"time"
@@ -18,11 +17,11 @@ import (
 )
 
 const (
-	msg1ReplayCapacity      = 1024
-	maxConcurrentSessions   = 32
-	sessionTurnQueueDepth   = 16
-	relayReconnectMinDelay  = 250 * time.Millisecond
-	relayReconnectMaxDelay  = 5 * time.Second
+	msg1ReplayCapacity     = 1024
+	maxConcurrentSessions  = 32
+	sessionTurnQueueDepth  = 16
+	relayReconnectMinDelay = 250 * time.Millisecond
+	relayReconnectMaxDelay = 5 * time.Second
 )
 
 // msg1ReplayGuard tracks recent SHA-256 digests of accepted Noise_IK msg1
@@ -124,9 +123,10 @@ func serveSharedBearerSessionsInteractive(
 	replay *msg1ReplayGuard,
 	handler InteractiveTurnHandler,
 ) error {
-	udp, isUDP := bearer.(*UDPPeerEndpoint)
-	if isUDP {
-		udp.ResetHandshakeTags()
+	dg, isDG := bearer.(DatagramSessionBearer)
+	singleSession := isDG && dg.SingleActiveSession()
+	if isDG {
+		dg.ResetHandshakeTags()
 	}
 	sessCtx, sessCancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
@@ -182,10 +182,10 @@ func serveSharedBearerSessionsInteractive(
 		default:
 		}
 		var raw []byte
-		var udpSrc *net.UDPAddr
+		var peerSrc any
 		var err error
-		if isUDP {
-			raw, udpSrc, err = udp.recvFrameWithAddr(ctx)
+		if isDG {
+			raw, peerSrc, err = dg.RecvFrameWithSource(ctx)
 		} else {
 			raw, err = bearer.RecvFrame(ctx)
 		}
@@ -208,8 +208,8 @@ func serveSharedBearerSessionsInteractive(
 					copy(sessions[i:], sessions[i+1:])
 					sessions[len(sessions)-1] = ms
 				}
-				if isUDP {
-					udp.commitRemoteAddr(udpSrc)
+				if isDG {
+					dg.CommitSource(peerSrc)
 				}
 				if dec.Kind != p2pcrypto.FrameKindCover {
 					targetCh := ms.queue
@@ -238,7 +238,7 @@ func serveSharedBearerSessionsInteractive(
 		if replay.Seen(raw) {
 			continue
 		}
-		newEp, hsErr := acceptSessionFromMsg1(ctx, bearer, localID, allowedPeers, tier, store, raw, udpSrc)
+		newEp, hsErr := acceptSessionFromMsg1(ctx, bearer, localID, allowedPeers, tier, store, raw, peerSrc)
 		if hsErr != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -250,7 +250,7 @@ func serveSharedBearerSessionsInteractive(
 			continue
 		}
 		replay.Record(raw)
-		if isUDP {
+		if singleSession {
 			// Direct UDP binds one active session BTP tag stream per socket.
 			for _, old := range sessions {
 				old.cancel()

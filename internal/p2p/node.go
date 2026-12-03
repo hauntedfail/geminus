@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"strings"
 	"sync"
 	"time"
@@ -54,13 +53,14 @@ func DialSession(
 		return nil, fmt.Errorf("%w: send msg1: %v", p2pwire.ErrFailClosed, err)
 	}
 	const maxRelayStaleFrames = 16
-	_, isRelay := bearer.(*RelayFrameConn)
+	toleratesStale := bearerToleratesStaleFrames(bearer)
+	dg, isDG := bearer.(DatagramSessionBearer)
 	var keys *p2pcrypto.SessionKeys
-	var udpSrc *net.UDPAddr
+	var peerSrc any
 	for attempt := 0; ; attempt++ {
 		var msg2 []byte
-		if udp, ok := bearer.(*UDPPeerEndpoint); ok {
-			msg2, udpSrc, err = udp.recvFrameWithAddr(ctx)
+		if isDG {
+			msg2, peerSrc, err = dg.RecvFrameWithSource(ctx)
 		} else {
 			msg2, err = bearer.RecvFrame(ctx)
 		}
@@ -68,7 +68,7 @@ func DialSession(
 			_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
 			return nil, fmt.Errorf("%w: recv msg2: %v", p2pwire.ErrFailClosed, err)
 		}
-		if !isRelay {
+		if !toleratesStale {
 			keys, err = hs.Complete(msg2)
 			if err != nil {
 				return nil, err
@@ -83,9 +83,9 @@ func DialSession(
 			return nil, err
 		}
 	}
-	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
-		udp.commitRemoteAddr(udpSrc)
-		if err := udp.ActivateSessionTags(keys.DemuxRoot, true); err != nil {
+	if isDG {
+		dg.CommitSource(peerSrc)
+		if err := dg.ActivateSessionTags(keys.DemuxRoot, true); err != nil {
 			return nil, err
 		}
 	}
@@ -115,11 +115,11 @@ func AcceptSession(
 	}
 	pol := p2pwire.NewPolicy(tier)
 	var msg1 []byte
-	var udpSrc *net.UDPAddr
+	var peerSrc any
 	var err error
-	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
-		udp.ResetHandshakeTags()
-		msg1, udpSrc, err = udp.recvFrameWithAddr(ctx)
+	if dg, ok := bearer.(DatagramSessionBearer); ok {
+		dg.ResetHandshakeTags()
+		msg1, peerSrc, err = dg.RecvFrameWithSource(ctx)
 	} else {
 		msg1, err = bearer.RecvFrame(ctx)
 	}
@@ -127,7 +127,7 @@ func AcceptSession(
 		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
 		return nil, fmt.Errorf("%w: recv msg1: %v", p2pwire.ErrFailClosed, err)
 	}
-	return acceptSessionFromMsg1(ctx, bearer, local, allowedPeers, tier, store, msg1, udpSrc)
+	return acceptSessionFromMsg1(ctx, bearer, local, allowedPeers, tier, store, msg1, peerSrc)
 }
 
 func acceptSessionFromMsg1(
@@ -138,7 +138,7 @@ func acceptSessionFromMsg1(
 	tier p2pwire.TransportMode,
 	store *p2pwire.LocalStore,
 	msg1 []byte,
-	udpSrc *net.UDPAddr,
+	peerSrc any,
 ) (*Endpoint, error) {
 	if !tier.IsPrivacyP2P() {
 		return nil, p2pwire.ErrFailClosed
@@ -148,10 +148,11 @@ func acceptSessionFromMsg1(
 	if err != nil {
 		return nil, err
 	}
-	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
-		udp.ResetHandshakeTags()
-		udp.commitRemoteAddr(udpSrc)
-		if err := udp.prepareSessionRecvTags(keys.DemuxRoot, false); err != nil {
+	dg, isDG := bearer.(DatagramSessionBearer)
+	if isDG {
+		dg.ResetHandshakeTags()
+		dg.CommitSource(peerSrc)
+		if err := dg.PrepareSessionRecvTags(keys.DemuxRoot, false); err != nil {
 			return nil, err
 		}
 	}
@@ -159,8 +160,8 @@ func acceptSessionFromMsg1(
 		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
 		return nil, fmt.Errorf("%w: send msg2: %v", p2pwire.ErrFailClosed, err)
 	}
-	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
-		udp.activateSessionSendTags(keys.DemuxRoot, false)
+	if isDG {
+		dg.ActivateSessionSendTags(keys.DemuxRoot, false)
 	}
 	return &Endpoint{
 		Bearer:    bearer,
@@ -191,13 +192,14 @@ func (e *Endpoint) SendEncrypted(ctx context.Context, streamClass, kind uint8, p
 // RecvEncrypted reads the next authenticated Layer 2 data frame, silently discarding
 // authenticated cover ticks after verifying their AEAD tag and replay sequence.
 func (e *Endpoint) RecvEncrypted(ctx context.Context) (*p2pcrypto.DecodedFrame, error) {
-	udp, isUDP := e.Bearer.(*UDPPeerEndpoint)
+	dg, isDG := e.Bearer.(DatagramSessionBearer)
+	toleratesStale := bearerToleratesStaleFrames(e.Bearer)
 	for {
 		var raw []byte
-		var udpSrc *net.UDPAddr
+		var peerSrc any
 		var err error
-		if isUDP {
-			raw, udpSrc, err = udp.recvFrameWithAddr(ctx)
+		if isDG {
+			raw, peerSrc, err = dg.RecvFrameWithSource(ctx)
 		} else {
 			raw, err = e.Bearer.RecvFrame(ctx)
 		}
@@ -207,20 +209,20 @@ func (e *Endpoint) RecvEncrypted(ctx context.Context) (*p2pcrypto.DecodedFrame, 
 		}
 		dec, err := e.Session.Open(raw)
 		if err != nil {
-			// On a shared blind relay slot, multiple concurrent Noise_IK
-			// sessions for the same peer share the return slot. Frames sealed
-			// under a different session's keys (or another session's msg2)
-			// fail the O(1) session-bound tag check without mutating ratchet
-			// state; skip them while still failing closed on replay/rollback.
-			if _, isRelay := e.Bearer.(*RelayFrameConn); isRelay &&
+			// On a shared blind relay or multi-relay slot, multiple concurrent
+			// Noise_IK sessions for the same peer share the return slot. Frames
+			// sealed under another session's keys fail the O(1) session-bound
+			// tag check without mutating ratchet state; skip them while still
+			// failing closed on replay/rollback.
+			if toleratesStale &&
 				!errors.Is(err, p2pcrypto.ErrReplayDetected) &&
 				!errors.Is(err, p2pcrypto.ErrEpochRollback) {
 				continue
 			}
 			return nil, err
 		}
-		if isUDP {
-			udp.commitRemoteAddr(udpSrc)
+		if isDG {
+			dg.CommitSource(peerSrc)
 		}
 		if dec.Kind == p2pcrypto.FrameKindCover {
 			continue

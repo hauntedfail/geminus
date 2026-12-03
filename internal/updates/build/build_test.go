@@ -320,3 +320,21 @@ func TestAStoppedBuildSaysWhatWasRunning(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+func TestHasExternalRequiresDetectsDeps(t *testing.T) {
+	dir := t.TempDir()
+	zeroMod := filepath.Join(dir, "zero.mod")
+	if err := os.WriteFile(zeroMod, []byte("module example.com/zero\n\ngo 1.25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := hasExternalRequires(zeroMod); err != nil || has {
+		t.Fatalf("zero.mod: has=%v err=%v", has, err)
+	}
+	depMod := filepath.Join(dir, "dep.mod")
+	if err := os.WriteFile(depMod, []byte("module example.com/dep\n\ngo 1.25\n\nrequire (\n\ttailscale.com v1.0.0\n)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := hasExternalRequires(depMod); err != nil || !has {
+		t.Fatalf("dep.mod: has=%v err=%v", has, err)
+	}
+}

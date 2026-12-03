@@ -62,8 +62,12 @@ for target in $TARGETS; do
 	fi
 	echo "build ${out}"
 	# Build only ./cmd/geminus, not test/fakeagent.
+	build_args=(-trimpath -ldflags "$ldflags" -o "$out")
+	if [ -n "${GO_BUILD_TAGS:-}" ]; then
+		build_args=(-tags "$GO_BUILD_TAGS" "${build_args[@]}")
+	fi
 	CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
-		go build -trimpath -ldflags "$ldflags" -o "$out" ./cmd/geminus
+		go build "${build_args[@]}" ./cmd/geminus
 done
 
 # The release server runs on one computer (sibyl, Linux on amd64).

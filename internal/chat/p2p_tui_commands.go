@@ -25,7 +25,7 @@ func handleP2PLiveCommand(
 	turnTimeout time.Duration,
 	turns int,
 	line string,
-) (switchPeer string, handled bool) {
+) (switchPeer string, switchTransport string, handled bool) {
 	if scmd, sarg, ok := shellLine(line); ok {
 		switch scmd {
 		case "pwd":
@@ -38,10 +38,10 @@ func handleP2PLiveCommand(
 				pr.line(pr.accent("◆ ") + "cwd: " + cfg.cwd)
 			}
 		}
-		return "", true
+		return "", "", true
 	}
 	if !strings.HasPrefix(line, "/") || strings.HasPrefix(line, "//") {
-		return "", false
+		return "", "", false
 	}
 	cmd, arg, _ := strings.Cut(line, " ")
 	arg = strings.TrimSpace(arg)
@@ -49,7 +49,7 @@ func handleP2PLiveCommand(
 	switch cmd {
 	case "/proof":
 		pr.line(ep.SecurityProof(ownerPub).FormatDetailed())
-		return "", true
+		return "", "", true
 	case "/status":
 		storeState := "off"
 		if store != nil {
@@ -63,29 +63,61 @@ func handleP2PLiveCommand(
 			"p2p status: mode=%s bearer=%s peer=%s session=%s runtime=%s %s cwd=%s turn_timeout=%s turns=%d cover=%t store=%s honcho=disabled ota=%s",
 			tierLabel, ep.Bearer.Kind(), peerShort, *sessionID, cfg.runtime, formatP2PTuningSummary(*cfg), cfg.cwd, turnTimeout, turns, cfg.cover, storeState, otaState,
 		))
-		return "", true
+		return "", "", true
 	case "/help":
-		pr.line("p2p commands: /persona [NAME], /harness [ID], /model [NAME|reset], /effort [LEVEL|reset], /mode [MODE], /cwd [DIR], !cd [DIR], !pwd, /new [ID], /proof, /status, /update [...], /post-human [on|off], /clawd [on|off], /quit")
-		return "", true
+		pr.line("p2p commands: /persona [NAME], /transport [NAME], /harness [ID], /model [NAME|reset], /effort [LEVEL|reset], /mode [MODE], /cwd [DIR], !cd [DIR], !pwd, /new [ID], /proof, /status, /update [...], /post-human [on|off], /clawd [on|off], /quit")
+		return "", "", true
+	case "/transport", "/transports":
+		if arg != "" {
+			if strings.EqualFold(arg, cfg.transportName) {
+				pr.line(pr.dim("already using transport " + cfg.transportName + " (" + ep.Bearer.Kind() + ")"))
+				return "", "", true
+			}
+			return "", strings.ToLower(arg), true
+		}
+		names := sortedTransportNames(cfg.transports)
+		if len(names) == 0 {
+			pr.line(pr.dim("active transport: " + ep.Bearer.Kind() + " (no alternate transports configured)"))
+			return "", "", true
+		}
+		items := make([]menuItem, 0, len(names))
+		for _, n := range names {
+			spec := cfg.transports[n]
+			items = append(items, menuItem{
+				value:   n,
+				label:   n,
+				desc:    transportSpecSummary(spec),
+				current: n == cfg.transportName,
+			})
+		}
+		if picked, ok := lv.selectOption(ctx, menuConfig{
+			title:    "Session Transport",
+			subtitle: "Switch bearer without losing session " + *sessionID,
+			items:    items,
+			noSearch: true,
+		}); ok && picked != "" && picked != cfg.transportName {
+			return "", picked, true
+		}
+		return "", "", true
 	case "/new":
 		if arg == "" {
 			*sessionID = "p2p-" + randomP2PHex(8)
 		} else if strings.ContainsAny(arg, `/\.. `) {
 			pr.line(pr.fail("✗ invalid session id"))
-			return "", true
+			return "", "", true
 		} else {
 			*sessionID = arg
 		}
 		lv.setPrompt("")
 		pr.line(pr.accent("◆ ") + "new p2p session: " + *sessionID)
-		return "", true
+		return "", "", true
 	case "/persona", "/personas":
 		if arg != "" {
 			if arg == cfg.peerName {
 				pr.line(pr.dim("already connected to " + arg))
-				return "", true
+				return "", "", true
 			}
-			return arg, true
+			return arg, "", true
 		}
 		var items []menuItem
 		subtitle := "Select peer to connect"
@@ -102,12 +134,12 @@ func handleP2PLiveCommand(
 		}
 		if len(items) == 0 {
 			pr.line(pr.dim("current peer: " + cfg.peerName + " (no other peers configured)"))
-			return "", true
+			return "", "", true
 		}
 		if picked, ok := lv.selectOption(ctx, menuConfig{title: "Select peer", subtitle: subtitle, searchPlaceholder: "Type to filter peers…", items: items}); ok && picked != "" && picked != cfg.peerName {
-			return picked, true
+			return picked, "", true
 		}
-		return "", true
+		return "", "", true
 	case "/harness", "/runtime":
 		if arg == "" {
 			items := []menuItem{
@@ -126,7 +158,7 @@ func handleP2PLiveCommand(
 				cfg.runtime = strings.ToLower(strings.TrimSpace(picked))
 				pr.line(pr.accent("◆ ") + "runtime: " + cfg.runtime)
 			}
-			return "", true
+			return "", "", true
 		}
 	case "/mode":
 		if arg == "" {
@@ -149,7 +181,7 @@ func handleP2PLiveCommand(
 				}
 				pr.line(pr.accent("◆ ") + "mode: " + picked)
 			}
-			return "", true
+			return "", "", true
 		}
 	case "/effort":
 		if arg == "" {
@@ -172,7 +204,7 @@ func handleP2PLiveCommand(
 				}
 				pr.line(pr.accent("◆ ") + "effort: " + picked)
 			}
-			return "", true
+			return "", "", true
 		}
 	case "/model":
 		if arg == "" {
@@ -198,7 +230,7 @@ func handleP2PLiveCommand(
 				}
 				pr.line(pr.accent("◆ ") + "model: " + picked)
 			}
-			return "", true
+			return "", "", true
 		}
 	case "/post-human", "/posthuman", "/helix":
 		next := !cfg.postHuman
@@ -206,7 +238,7 @@ func handleP2PLiveCommand(
 			b, err := parseBoolToggle(arg)
 			if err != nil {
 				pr.line(pr.fail("✗ usage: /post-human [on|off]"))
-				return "", true
+				return "", "", true
 			}
 			next = b
 		}
@@ -215,14 +247,14 @@ func handleP2PLiveCommand(
 			_ = cfg.saveUI(&next, nil)
 		}
 		pr.line(pr.accent("◆ ") + fmt.Sprintf("Post-Human (Helix): %t", next))
-		return "", true
+		return "", "", true
 	case "/clawd":
 		next := !cfg.clawd
 		if arg != "" {
 			b, err := parseBoolToggle(arg)
 			if err != nil {
 				pr.line(pr.fail("✗ usage: /clawd [on|off]"))
-				return "", true
+				return "", "", true
 			}
 			next = b
 		}
@@ -231,26 +263,26 @@ func handleP2PLiveCommand(
 			_ = cfg.saveUI(nil, &next)
 		}
 		pr.line(pr.accent("◆ ") + fmt.Sprintf("Clawd mode: %t", next))
-		return "", true
+		return "", "", true
 	case "/update":
 		if ota == nil {
 			pr.line(pr.dim("p2p ota: disabled in strict privacy mode (use `geminus update` outside --p2p)"))
-			return "", true
+			return "", "", true
 		}
 		said, installed, err := ota.RunCommand(ctx, arg)
 		if err != nil {
 			pr.line(pr.fail("✗ update: " + sanitize(err.Error())))
-			return "", true
+			return "", "", true
 		}
 		pr.line(pr.accent("◆ ") + said)
 		if installed {
 			pr.line(pr.dim("The new program runs the next time geminus starts."))
 		}
-		return "", true
+		return "", "", true
 	}
 
 	if handleP2PSessionTuningCommand(line, cfg, lv, lv) {
-		return "", true
+		return "", "", true
 	}
-	return "", false
+	return "", "", false
 }

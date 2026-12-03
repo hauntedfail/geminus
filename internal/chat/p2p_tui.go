@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/p2p"
+	"github.com/hauntedfail/geminus/internal/p2pcrypto"
 	"github.com/hauntedfail/geminus/internal/p2pwire"
 	"github.com/hauntedfail/geminus/internal/version"
 )
@@ -152,7 +152,9 @@ func startP2PLive(
 // (0, "", false) if stdin/stdout cannot host the full-screen console.
 func runP2PLive(
 	ctx context.Context,
-	ep *p2p.Endpoint,
+	holder *epHolder,
+	localID *p2pcrypto.PeerIdentity,
+	peerPub p2pcrypto.PeerPublic,
 	ownerPriv ed25519.PrivateKey,
 	cfg p2pConfig,
 	tier p2pwire.TransportMode,
@@ -161,6 +163,7 @@ func runP2PLive(
 	in io.Reader,
 	out, errw io.Writer,
 ) (int, string, bool) {
+	ep := holder.current()
 	lv, pr, lines, runCtx, stop, ok := startP2PLive(ctx, in, out, cfg.clawd)
 	if !ok {
 		return 0, "", false
@@ -496,7 +499,7 @@ func runP2PLive(
 			}
 			echoUserLine(line)
 
-			switchPeer, handled := handleP2PLiveCommand(
+			switchPeer, switchTransport, handled := handleP2PLiveCommand(
 				runCtx, lv, pr, ep, ownerPub, &cfg, tierLabel, peerShort,
 				&sessionID, store, ota, turnTimeout, turns, line,
 			)
@@ -505,6 +508,27 @@ func runP2PLive(
 					activeCancel()
 				}
 				return 0, switchPeer, true
+			}
+			if switchTransport != "" {
+				if activeTurn != 0 {
+					pr.line(pr.fail("✗ finish or cancel the active turn before switching transport"))
+					syncView()
+					continue
+				}
+				newEP, newTier, serr := switchP2PTransport(runCtx, ep, &cfg, switchTransport, localID, peerPub, store)
+				if serr != nil {
+					pr.line(pr.fail("✗ transport switch failed: " + sanitize(serr.Error())))
+					syncView()
+					continue
+				}
+				ep = newEP
+				holder.set(ep)
+				tier = newTier
+				tierLabel = p2pTierLabel(tier)
+				pr.line(pr.accent("◆ ") + fmt.Sprintf("transport switched -> %s (%s · %s · session %s preserved)", cfg.transportName, tierLabel, ep.Bearer.Kind(), sessionID))
+				pr.line(ep.SecurityProof(ownerPub).FormatBanner())
+				syncView()
+				continue
 			}
 			if handled {
 				syncView()
