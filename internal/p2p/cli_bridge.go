@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -196,10 +198,55 @@ type bridgeWorker struct {
 	stderr     *boundedBuffer
 }
 
+func validateBridgeHexPubKey(flagName, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	decoded, err := hex.DecodeString(trimmed)
+	if err != nil || len(decoded) != ed25519.PublicKeySize {
+		return "", fmt.Errorf("--bridge-cmd: %s must be a 64-char hex Ed25519 public key (got len=%d)", flagName, len(trimmed))
+	}
+	return strings.ToLower(trimmed), nil
+}
+
+func validateP2PExecFlagValues(argv []string, expectedLocalPubHex string) error {
+	wantLocal := strings.ToLower(strings.TrimSpace(expectedLocalPubHex))
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
+		var flagName, val string
+		switch {
+		case arg == "--local-peer-pub" || arg == "--owner-pub":
+			flagName = arg
+			if i+1 >= len(argv) {
+				return fmt.Errorf("--bridge-cmd: %s is missing a value", flagName)
+			}
+			val = argv[i+1]
+			i++
+		case strings.HasPrefix(arg, "--local-peer-pub="):
+			flagName = "--local-peer-pub"
+			val = strings.TrimPrefix(arg, "--local-peer-pub=")
+		case strings.HasPrefix(arg, "--owner-pub="):
+			flagName = "--owner-pub"
+			val = strings.TrimPrefix(arg, "--owner-pub=")
+		default:
+			continue
+		}
+		norm, err := validateBridgeHexPubKey(flagName, val)
+		if err != nil {
+			return err
+		}
+		if flagName == "--local-peer-pub" && wantLocal != "" && norm != wantLocal {
+			return fmt.Errorf("--bridge-cmd: --local-peer-pub does not match --identity signing public key")
+		}
+	}
+	return nil
+}
+
 func newBridgeWorker(cmdline, localPeerPubHex, ownerPubHex, storeDir string) (*bridgeWorker, error) {
 	argv, err := splitBridgeCmd(cmdline)
 	if err != nil {
 		return nil, err
+	}
+	if _, err := exec.LookPath(argv[0]); err != nil {
+		return nil, fmt.Errorf("--bridge-cmd executable %q not found: %w", argv[0], err)
 	}
 	hasLocalPubFlag := false
 	hasOwnerPubFlag := false
@@ -224,6 +271,9 @@ func newBridgeWorker(cmdline, localPeerPubHex, ownerPubHex, storeDir string) (*b
 	}
 	ownedReplayDir := ""
 	if isP2PExec {
+		if err := validateP2PExecFlagValues(argv, localPeerPubHex); err != nil {
+			return nil, err
+		}
 		if !hasLocalPubFlag {
 			argv = append(argv, "--local-peer-pub", localPeerPubHex)
 		}

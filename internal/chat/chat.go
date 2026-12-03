@@ -378,6 +378,10 @@ func (a *App) main(req request, in io.Reader, errw io.Writer) int {
 
 	a.lookForRelease()
 
+	if a.legacyNotice != "" {
+		a.Out.line(a.Out.warn(a.legacyNotice))
+	}
+
 	name := req.persona
 	explicit := name != ""
 	if name == "" {
@@ -410,9 +414,6 @@ func (a *App) main(req request, in io.Reader, errw io.Writer) int {
 			return 1
 		}
 		a.Out.line(a.Out.fail("✗ " + err.Error()))
-	}
-	if a.legacyNotice != "" {
-		a.Out.line(a.Out.warn(a.legacyNotice))
 	}
 	if updatedFrom != "" && updatedFrom != version.Version {
 		if a.clawdEnabled() {
