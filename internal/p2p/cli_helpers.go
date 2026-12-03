@@ -447,13 +447,30 @@ func runCLIRelay(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 
 	fmt.Fprintf(stdout, "READY %s\n", ln.Addr().String())
+	sweepStop := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sweepStop:
+				return
+			case <-ticker.C:
+				relaySrv.SweepExpired()
+			}
+		}
+	}()
+	defer close(sweepStop)
+
 	go func() {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutCtx)
+		relaySrv.CloseAll()
 	}()
 	err = httpSrv.Serve(ln)
+	relaySrv.CloseAll()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

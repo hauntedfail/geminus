@@ -2,7 +2,6 @@ package p2p
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
@@ -30,73 +29,6 @@ const (
 	bridgeStderrDrainWait  = 100 * time.Millisecond
 	bridgeCloseGrace       = 1 * time.Second
 )
-
-type bridgeReplayKey struct {
-	targetPeer string
-	sessionID  string
-	turnNonce  string
-}
-
-type bridgeReplayGuard struct {
-	max   int
-	seen  map[bridgeReplayKey]struct{}
-	order []bridgeReplayKey
-}
-
-func newBridgeReplayGuard(max int) *bridgeReplayGuard {
-	if max < 1 {
-		max = 1
-	}
-	return &bridgeReplayGuard{
-		max:  max,
-		seen: make(map[bridgeReplayKey]struct{}),
-	}
-}
-
-func (g *bridgeReplayGuard) checkAndMark(targetPeer, sessionID, turnNonce string) bool {
-	key := bridgeReplayKey{
-		targetPeer: targetPeer,
-		sessionID:  sessionID,
-		turnNonce:  turnNonce,
-	}
-	if _, dup := g.seen[key]; dup {
-		return false
-	}
-	g.seen[key] = struct{}{}
-	g.order = append(g.order, key)
-	if len(g.seen) > g.max {
-		oldest := g.order[0]
-		g.order = g.order[1:]
-		delete(g.seen, oldest)
-	}
-	return true
-}
-
-type boundedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-	max int
-}
-
-func (b *boundedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.buf.Len() < b.max {
-		rem := b.max - b.buf.Len()
-		if len(p) > rem {
-			b.buf.Write(p[:rem])
-		} else {
-			b.buf.Write(p)
-		}
-	}
-	return len(p), nil
-}
-
-func (b *boundedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return strings.TrimSpace(b.buf.String())
-}
 
 // splitBridgeCmd parses a command string into argv without invoking a shell,
 // supporting single quotes, double quotes, and backslash escapes.
@@ -304,7 +236,20 @@ func newBridgeWorker(cmdline, localPeerPubHex, ownerPubHex, storeDir string) (*b
 
 func (w *bridgeWorker) ensureStartedLocked() error {
 	if w.cmd != nil {
-		return nil
+		// If the persistent subprocess exited while idle, clean it up and respawn
+		// transparently before writing the next prompt.
+		if w.waitDone != nil {
+			select {
+			case <-w.waitDone:
+				w.waitDone = nil
+				w.cmd = nil
+				w.stopLocked()
+			default:
+				return nil
+			}
+		} else {
+			return nil
+		}
 	}
 	cmd := exec.Command(w.argv[0], w.argv[1:]...)
 	configureBridgeCmd(cmd)

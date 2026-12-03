@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,9 +33,10 @@ var (
 // Onion Service (or Nym SOCKS5) proxy using strict remote hostname resolution
 // (ATYP=0x03) so ZERO local DNS queries ever occur (IF-9).
 type SOCKS5FrameConn struct {
-	conn net.Conn
-	rmu  sync.Mutex
-	wmu  sync.Mutex
+	conn   net.Conn
+	rmu    sync.Mutex
+	wmu    sync.Mutex
+	closed atomic.Bool
 }
 
 // ValidateOnionTarget enforces that target is a Tor v3 "<56-base32>.onion:<port>"
@@ -147,6 +150,9 @@ func (s *SOCKS5FrameConn) Kind() string {
 }
 
 func (s *SOCKS5FrameConn) SendFrame(ctx context.Context, frame []byte) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
 	if len(frame) == 0 || len(frame) > MaxWireFrameBytes {
 		return ErrOversizedFrame
 	}
@@ -159,13 +165,24 @@ func (s *SOCKS5FrameConn) SendFrame(ctx context.Context, frame []byte) error {
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], uint32(len(frame)))
 	if _, err := s.conn.Write(hdr[:]); err != nil {
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			s.closed.Store(true)
+		}
 		return err
 	}
-	_, err := s.conn.Write(frame)
-	return err
+	if _, err := s.conn.Write(frame); err != nil {
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			s.closed.Store(true)
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *SOCKS5FrameConn) RecvFrame(ctx context.Context) ([]byte, error) {
+	if s.closed.Load() {
+		return nil, ErrClosed
+	}
 	s.rmu.Lock()
 	defer s.rmu.Unlock()
 	if dl, ok := ctx.Deadline(); ok {
@@ -174,6 +191,9 @@ func (s *SOCKS5FrameConn) RecvFrame(ctx context.Context) ([]byte, error) {
 	}
 	var hdr [4]byte
 	if _, err := io.ReadFull(s.conn, hdr[:]); err != nil {
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			s.closed.Store(true)
+		}
 		return nil, err
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
@@ -182,11 +202,19 @@ func (s *SOCKS5FrameConn) RecvFrame(ctx context.Context) ([]byte, error) {
 	}
 	buf := make([]byte, n)
 	if _, err := io.ReadFull(s.conn, buf); err != nil {
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			s.closed.Store(true)
+		}
 		return nil, err
 	}
 	return buf, nil
 }
 
+func (s *SOCKS5FrameConn) IsClosed() bool {
+	return s.closed.Load()
+}
+
 func (s *SOCKS5FrameConn) Close() error {
+	s.closed.Store(true)
 	return s.conn.Close()
 }
