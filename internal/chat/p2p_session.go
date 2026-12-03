@@ -23,30 +23,35 @@ import (
 )
 
 const (
-	p2pDefaultTimeout = 60 * time.Second
-	p2pCoverInterval  = 500 * time.Millisecond
+	p2pDefaultTimeout     = 60 * time.Second
+	p2pDefaultTurnTimeout = 30 * time.Minute
+	p2pCoverInterval      = 500 * time.Millisecond
 )
 
 type p2pConfig struct {
-	enabled   bool
-	peerName  string
-	tier      int
-	identity  string
-	peerPub   string
-	ownerKey  string
-	udpAddr   string
-	relayURL  string
-	hop1URL   string
-	hop2URL   string
-	slotIn    string
-	slotOut   string
-	torSOCKS5 string
-	onionAddr string
-	storeDir  string
-	cover     bool
-	runtime   string
-	cwd       string
-	timeout   time.Duration
+	enabled     bool
+	peerName    string
+	tier        int
+	identity    string
+	peerPub     string
+	ownerKey    string
+	udpAddr     string
+	relayURL    string
+	hop1URL     string
+	hop2URL     string
+	slotIn      string
+	slotOut     string
+	torSOCKS5   string
+	onionAddr   string
+	storeDir    string
+	cover       bool
+	runtime     string
+	cwd         string
+	model       string
+	effort      string
+	mode        string
+	timeout     time.Duration
+	turnTimeout time.Duration
 }
 
 // p2pOTA is an optional callback bridge supplied only in default Tier 1 P2P
@@ -100,12 +105,29 @@ func parseP2PConfig(args []string, errw io.Writer) (p2pConfig, error) {
 	fs.BoolVar(&cfg.cover, "p2p-cover", false, "emit periodic encrypted cover ticks")
 	fs.StringVar(&cfg.runtime, "p2p-runtime", "hermes", "remote agent runtime name")
 	fs.StringVar(&cfg.cwd, "p2p-cwd", ".", "remote working directory")
-	fs.DurationVar(&cfg.timeout, "p2p-timeout", p2pDefaultTimeout, "per-handshake and per-turn deadline")
+	fs.StringVar(&cfg.model, "p2p-model", "", "remote agent model override")
+	fs.StringVar(&cfg.effort, "p2p-effort", "", "remote agent reasoning effort override")
+	fs.StringVar(&cfg.mode, "p2p-mode", "", "remote agent permission mode (auto|read-only|accept-edits|bypass|manual)")
+	fs.DurationVar(&cfg.timeout, "p2p-timeout", p2pDefaultTimeout, "per-handshake deadline")
+	fs.DurationVar(&cfg.turnTimeout, "p2p-turn-timeout", 0, "per-turn deadline (defaults to 30m, or --p2p-timeout when explicitly passed)")
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}
 	if fs.NArg() > 0 {
 		return cfg, fmt.Errorf("unexpected positional arguments in --p2p mode: %s", strings.Join(fs.Args(), " "))
+	}
+	if cfg.turnTimeout == 0 {
+		explicitTimeout := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "p2p-timeout" {
+				explicitTimeout = true
+			}
+		})
+		if explicitTimeout {
+			cfg.turnTimeout = cfg.timeout
+		} else {
+			cfg.turnTimeout = p2pDefaultTurnTimeout
+		}
 	}
 	return cfg, nil
 }
@@ -113,6 +135,12 @@ func parseP2PConfig(args []string, errw io.Writer) (p2pConfig, error) {
 func validateP2PConfig(cfg p2pConfig) (p2pwire.TransportMode, error) {
 	if cfg.timeout <= 0 {
 		return 0, errors.New("--p2p-timeout must be positive")
+	}
+	if cfg.turnTimeout < 0 {
+		return 0, errors.New("--p2p-turn-timeout must be positive")
+	}
+	if !isValidP2PMode(strings.ToLower(strings.TrimSpace(cfg.mode))) {
+		return 0, fmt.Errorf("invalid --p2p-mode %q: must be auto, read-only, accept-edits, bypass, or manual", cfg.mode)
 	}
 	var tier p2pwire.TransportMode
 	switch cfg.tier {
@@ -374,13 +402,13 @@ func runP2PLoop(
 
 	lines := readLines(in)
 	interactive := isTerminal(in)
+	turnTimeout := cfg.turnTimeout
+	if turnTimeout <= 0 {
+		turnTimeout = p2pDefaultTurnTimeout
+	}
 	for {
 		if interactive {
-			label := tierLabel
-			if cfg.peerName != "" {
-				label = cfg.peerName + "/" + tierLabel
-			}
-			fmt.Fprintf(out, "p2p[%s] ❯ ", label)
+			fmt.Fprintf(out, "p2p[%s] ❯ ", p2pPromptLabel(cfg, tierLabel))
 		}
 		var rawLine string
 		var ok bool
@@ -431,8 +459,8 @@ func runP2PLoop(
 				otaState = ota.Summary()
 			}
 			fmt.Fprintf(out,
-				"p2p status: mode=%s bearer=%s peer=%s session=%s runtime=%s cwd=%s turns=%d cover=%t store=%s honcho=disabled ota=%s\n",
-				tierLabel, ep.Bearer.Kind(), peerShort, sessionID, cfg.runtime, cfg.cwd, turns, cfg.cover, storeState, otaState,
+				"p2p status: mode=%s bearer=%s peer=%s session=%s runtime=%s %s cwd=%s turn_timeout=%s turns=%d cover=%t store=%s honcho=disabled ota=%s\n",
+				tierLabel, ep.Bearer.Kind(), peerShort, sessionID, cfg.runtime, formatP2PTuningSummary(cfg), cfg.cwd, turnTimeout, turns, cfg.cover, storeState, otaState,
 			)
 			continue
 		case line == "/update" || strings.HasPrefix(line, "/update "):
@@ -452,7 +480,7 @@ func runP2PLoop(
 			}
 			continue
 		case line == "/help":
-			fmt.Fprintln(out, "p2p commands: /proof, /status, /update [status|channel|pin|unpin|versions|auto], /new [session-id], /quit, /help")
+			fmt.Fprintln(out, "p2p commands: /proof, /status, /runtime [name], /model [name|reset], /effort [level|reset], /mode [auto|read-only|accept-edits|bypass|manual], /cwd [path], /update [status|channel|pin|unpin|versions|auto], /new [session-id], /quit, /help")
 			continue
 		case line == "/new" || strings.HasPrefix(line, "/new "):
 			arg := strings.TrimSpace(strings.TrimPrefix(line, "/new"))
@@ -467,18 +495,14 @@ func runP2PLoop(
 			fmt.Fprintf(out, "new p2p session: %s\n", sessionID)
 			continue
 		}
-
-		turnNonce := randomP2PHex(16)
-		prompt := p2pwire.PromptEnvelope{
-			SessionID: sessionID,
-			TurnNonce: turnNonce,
-			Runtime:   cfg.runtime,
-			CWD:       cfg.cwd,
-			Payload:   line,
-			Timestamp: time.Now().Unix(),
+		if handleP2PSessionTuningCommand(line, &cfg, out, errw) {
+			continue
 		}
 
-		turnCtx, turnCancel := context.WithTimeout(ctx, cfg.timeout)
+		turnNonce := randomP2PHex(16)
+		prompt := buildP2PPromptEnvelope(cfg, sessionID, turnNonce, line, time.Now().Unix())
+
+		turnCtx, turnCancel := context.WithTimeout(ctx, turnTimeout)
 		var streamed strings.Builder
 		reply, err := ep.SendPromptAndRecv(turnCtx, ownerPriv, prompt, func(delta string) {
 			streamed.WriteString(delta)
@@ -490,7 +514,7 @@ func runP2PLoop(
 				fmt.Fprintln(out)
 			}
 			if errors.Is(err, context.DeadlineExceeded) {
-				fmt.Fprintf(errw, "geminus: p2p: turn timed out after %s: %v\n", cfg.timeout, err)
+				fmt.Fprintf(errw, "geminus: p2p: turn timed out after %s: %v\n", turnTimeout, err)
 			} else {
 				fmt.Fprintf(errw, "geminus: p2p: %v\n", err)
 			}

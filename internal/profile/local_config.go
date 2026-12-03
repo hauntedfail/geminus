@@ -56,6 +56,9 @@ type LocalP2PPeer struct {
 	StoreDir  string `json:"store_dir,omitempty"`
 	Runtime   string `json:"runtime,omitempty"`
 	CWD       string `json:"cwd,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Effort    string `json:"effort,omitempty"`
+	Mode      string `json:"mode,omitempty"`
 	Cover     *bool  `json:"cover,omitempty"`
 }
 

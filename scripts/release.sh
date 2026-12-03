@@ -88,6 +88,7 @@ for at in "$tagged" "$remote"; do
 done
 
 go vet ./...
+go test -race -count=1 ./internal/p2pcrypto/... ./internal/p2p/... ./internal/p2pwire/...
 go test ./... -count=1
 
 if [ -z "$tagged" ]; then
