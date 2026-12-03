@@ -161,14 +161,28 @@ func (u *UDPPeerEndpoint) ResetHandshakeTags() {
 // ActivateSessionTags switches outgoing and incoming BTP tags to per-packet
 // rotating one-time session tags derived from the Layer 2 handshake DemuxRoot.
 func (u *UDPPeerEndpoint) ActivateSessionTags(demuxRoot [32]byte, isInitiator bool) error {
-	var sendDir, recvDir byte
-	if isInitiator {
-		sendDir, recvDir = 1, 2
-	} else {
-		sendDir, recvDir = 2, 1
-	}
-	if err := u.tags.RegisterSession(u.peerKey, demuxRoot, recvDir, time.Now()); err != nil {
+	if err := u.prepareSessionRecvTags(demuxRoot, isInitiator); err != nil {
 		return err
+	}
+	u.activateSessionSendTags(demuxRoot, isInitiator)
+	return nil
+}
+
+// prepareSessionRecvTags registers incoming rotating session tags ahead of
+// sending msg2 so a fast initiator's first encrypted frame cannot race ahead
+// of responder tag activation and trigger a silent drop.
+func (u *UDPPeerEndpoint) prepareSessionRecvTags(demuxRoot [32]byte, isInitiator bool) error {
+	var recvDir byte = 1
+	if isInitiator {
+		recvDir = 2
+	}
+	return u.tags.RegisterSession(u.peerKey, demuxRoot, recvDir, time.Now())
+}
+
+func (u *UDPPeerEndpoint) activateSessionSendTags(demuxRoot [32]byte, isInitiator bool) {
+	var sendDir byte = 2
+	if isInitiator {
+		sendDir = 1
 	}
 	u.mu.Lock()
 	u.sendDemuxRoot = demuxRoot
@@ -176,7 +190,6 @@ func (u *UDPPeerEndpoint) ActivateSessionTags(demuxRoot [32]byte, isInitiator bo
 	u.sendSlot = 0
 	u.useSessionTag = true
 	u.mu.Unlock()
-	return nil
 }
 
 func (u *UDPPeerEndpoint) nextSendTag() (p2pcrypto.DemuxTag, error) {

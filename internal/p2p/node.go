@@ -150,15 +150,16 @@ func acceptSessionFromMsg1(
 	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
 		udp.ResetHandshakeTags()
 		udp.commitRemoteAddr(udpSrc)
+		if err := udp.prepareSessionRecvTags(keys.DemuxRoot, false); err != nil {
+			return nil, err
+		}
 	}
 	if err := bearer.SendFrame(ctx, msg2); err != nil {
 		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
 		return nil, fmt.Errorf("%w: send msg2: %v", p2pwire.ErrFailClosed, err)
 	}
 	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
-		if err := udp.ActivateSessionTags(keys.DemuxRoot, false); err != nil {
-			return nil, err
-		}
+		udp.activateSessionSendTags(keys.DemuxRoot, false)
 	}
 	return &Endpoint{
 		Bearer:    bearer,
