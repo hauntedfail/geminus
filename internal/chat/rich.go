@@ -105,7 +105,10 @@ func (a *App) startLive(in io.Reader, withSplash bool) (stop func(), ok bool) {
 			}
 		}()
 	}
+	ir := newInputReader(inFile)
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		defer close(lines)
 		var parser keyParser
 		buf := make([]byte, 4096)
@@ -115,7 +118,7 @@ func (a *App) startLive(in io.Reader, withSplash bool) (stop func(), ok bool) {
 				return
 			default:
 			}
-			n, err := inFile.Read(buf)
+			n, err := ir.Read(buf)
 			select {
 			case <-done:
 				return
@@ -137,7 +140,11 @@ func (a *App) startLive(in io.Reader, withSplash bool) (stop func(), ok bool) {
 		}
 		stopped = true
 		close(done)
-		cancelInputRead(inFile)
+		ir.Close()
+		select {
+		case <-readerDone:
+		case <-time.After(250 * time.Millisecond):
+		}
 		lv.close()
 		restore()
 		cancel()
@@ -274,7 +281,7 @@ func (a *App) loopLive() {
 			if err := a.handle(line); err != nil {
 				a.Out.line(a.Out.fail("✗ " + err.Error()))
 			}
-			if a.restarting {
+			if a.restarting || a.switchToPeer != "" {
 				return
 			}
 			a.ensureStream()

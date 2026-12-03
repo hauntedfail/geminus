@@ -80,6 +80,7 @@ var (
 	rawMode         = tui.RawMode
 	termSize        = tui.TermSize
 	cancelInputRead = tui.CancelInputRead
+	newInputReader  = tui.NewInputReader
 	unsafeRune = tui.UnsafeRune
 	sanitize   = tui.Sanitize
 	oneLine    = tui.OneLine

@@ -128,36 +128,28 @@ func (o *defaultP2POTA) RunCommand(ctx context.Context, arg string) (string, boo
 	}
 }
 
-// maybeRunDefaultP2P checks whether a normal (non-`--p2p`, non-`--legacy-honcho`)
-// invocation should run over P2P by default because a local P2P route exists for
-// the target peer. If it handles the invocation, handled is true and code is the
-// process exit code.
-func maybeRunDefaultP2P(ctx context.Context, req request, in io.Reader, out, errw io.Writer) (code int, handled bool) {
-	if req.badUsage || req.version || req.help || req.keygen || req.update || req.channel || req.verify || req.release != "" || req.list || req.legacyHoncho {
-		return 0, false
+// runDefaultP2PSession executes a single default-P2P session for targetName
+// (which must have a local P2P route). When the user switches peers via
+// /persona, nextPeer is returned non-empty so the caller's unified router can
+// connect to the new peer over P2P or fall back cleanly to legacy Honcho.
+func runDefaultP2PSession(
+	ctx context.Context,
+	req request,
+	cfg profile.LocalConfig,
+	home string,
+	targetName string,
+	harnessOverride string,
+	cwdOverride string,
+	in io.Reader,
+	sharedLines <-chan string,
+	out, errw io.Writer,
+) (code int, nextPeer string) {
+	peer, ok := cfg.ResolveP2PPeerIn(targetName, home)
+	if !ok {
+		return 1, ""
 	}
-	if req.resume != "" || req.latest {
-		// Honcho session IDs are legacy-only; let legacy path handle them with deprecation warning.
-		return 0, false
-	}
-	cfg, err := profile.LoadLocalConfig()
-	if err != nil {
-		return 0, false
-	}
-	if strings.EqualFold(strings.TrimSpace(cfg.Transport), "legacy-honcho") || strings.EqualFold(strings.TrimSpace(cfg.Transport), "honcho") {
-		return 0, false
-	}
-	home, _ := profile.HermesHome()
-	targetName := strings.TrimSpace(req.persona)
-	if targetName == "" {
-		targetName = cfg.DefaultP2PPeerName(home)
-	}
-	if targetName == "" {
-		return 0, false
-	}
-	if _, ok := cfg.ResolveP2PPeerIn(targetName, home); !ok {
-		return 0, false
-	}
+	knownPeers := cfg.ListP2PPeers(home)
+	sort.Strings(knownPeers)
 
 	saveUI := func(postHuman, clawd *bool) error {
 		cur, lerr := profile.LoadLocalConfig()
@@ -175,91 +167,85 @@ func maybeRunDefaultP2P(ctx context.Context, req request, in io.Reader, out, err
 		return profile.SaveLocalConfig(cur)
 	}
 
-	harnessOverride := req.harness
-	cwdOverride := req.cwd
-	for {
-		curCfg, lerr := profile.LoadLocalConfig()
-		if lerr == nil {
-			cfg = curCfg
+	postHuman := cfg.PostHuman != nil && *cfg.PostHuman
+	clawdOn := cfg.Clawd != nil && *cfg.Clawd
+	if req.clawd {
+		clawdOn = true
+	} else if req.noClawd {
+		clawdOn = false
+	} else if raw := strings.TrimSpace(os.Getenv(clawdEnv)); raw != "" {
+		if b, berr := parseBoolToggle(raw); berr == nil {
+			clawdOn = b
 		}
-		peer, ok := cfg.ResolveP2PPeerIn(targetName, home)
-		if !ok {
-			fmt.Fprintf(errw, "geminus: p2p: peer %q is not configured for P2P\n", targetName)
-			return 1, true
-		}
-		knownPeers := cfg.ListP2PPeers(home)
-		sort.Strings(knownPeers)
-
-		postHuman := cfg.PostHuman != nil && *cfg.PostHuman
-		clawdOn := cfg.Clawd != nil && *cfg.Clawd
-		if req.clawd {
-			clawdOn = true
-		} else if req.noClawd {
-			clawdOn = false
-		} else if raw := strings.TrimSpace(os.Getenv(clawdEnv)); raw != "" {
-			if b, berr := parseBoolToggle(raw); berr == nil {
-				clawdOn = b
-			}
-		}
-
-		p2pCfg := p2pConfig{
-			enabled:     true,
-			peerName:    targetName,
-			tier:        peer.Tier,
-			identity:    peer.Identity,
-			peerPub:     peer.PeerPub,
-			ownerKey:    peer.OwnerKey,
-			udpAddr:     peer.UDP,
-			relayURL:    peer.Relay,
-			hop1URL:     peer.Hop1,
-			hop2URL:     peer.Hop2,
-			slotIn:      peer.SlotIn,
-			slotOut:     peer.SlotOut,
-			torSOCKS5:   peer.TorSOCKS5,
-			onionAddr:   peer.Onion,
-			storeDir:    peer.StoreDir,
-			runtime:     peer.Runtime,
-			cwd:         peer.CWD,
-			model:       peer.Model,
-			effort:      peer.Effort,
-			mode:        peer.Mode,
-			postHuman:   postHuman,
-			clawd:       clawdOn,
-			knownPeers:  knownPeers,
-			saveUI:      saveUI,
-			timeout:     p2pDefaultTimeout,
-			turnTimeout: p2pDefaultTurnTimeout,
-		}
-		if peer.Cover != nil {
-			p2pCfg.cover = *peer.Cover
-		}
-		if harnessOverride != "" {
-			p2pCfg.runtime = harnessOverride
-		}
-		if p2pCfg.runtime == "" {
-			p2pCfg.runtime = "hermes"
-		}
-		if cwdOverride != "" {
-			p2pCfg.cwd = cwdOverride
-		}
-		if p2pCfg.cwd == "" {
-			p2pCfg.cwd = "."
-		}
-
-		// Default P2P Tier 1 keeps OTA enabled unless --no-ota is passed;
-		// Tier 2 (Tor) strictly disables OTA to preserve P-CERT Tier 2 isolation.
-		var ota p2pOTA
-		if !req.noOTA && p2pCfg.tier != 2 && p2pCfg.torSOCKS5 == "" && p2pCfg.onionAddr == "" {
-			ota = newDefaultP2POTA()
-		}
-		code, nextPeer := runP2PWithConfig(ctx, p2pCfg, ota, in, out, errw)
-		if nextPeer == "" {
-			return code, true
-		}
-		targetName = nextPeer
-		harnessOverride = ""
-		cwdOverride = ""
 	}
+
+	isTier2 := peer.Tier == 2 || peer.TorSOCKS5 != "" || peer.Onion != ""
+	var listPeersFn func(context.Context) []peerEntry
+	if !isTier2 {
+		listPeersFn = func(lctx context.Context) []peerEntry {
+			curCfg, lerr := profile.LoadLocalConfig()
+			if lerr != nil {
+				curCfg = cfg
+			}
+			peers, _, _ := discoverUnifiedPeers(lctx, curCfg, home, true)
+			return peers
+		}
+	}
+
+	p2pCfg := p2pConfig{
+		enabled:         true,
+		peerName:        targetName,
+		tier:            peer.Tier,
+		identity:        peer.Identity,
+		peerPub:         peer.PeerPub,
+		ownerKey:        peer.OwnerKey,
+		udpAddr:         peer.UDP,
+		relayURL:        peer.Relay,
+		hop1URL:         peer.Hop1,
+		hop2URL:         peer.Hop2,
+		slotIn:          peer.SlotIn,
+		slotOut:         peer.SlotOut,
+		torSOCKS5:       peer.TorSOCKS5,
+		onionAddr:       peer.Onion,
+		storeDir:        peer.StoreDir,
+		runtime:         peer.Runtime,
+		cwd:             peer.CWD,
+		model:           peer.Model,
+		effort:          peer.Effort,
+		mode:            peer.Mode,
+		postHuman:       postHuman,
+		clawd:           clawdOn,
+		knownPeers:      knownPeers,
+		listPeers:       listPeersFn,
+		allowLegacyHint: !isTier2,
+		saveUI:          saveUI,
+		timeout:         p2pDefaultTimeout,
+		turnTimeout:     p2pDefaultTurnTimeout,
+		sharedLines:     sharedLines,
+	}
+	if peer.Cover != nil {
+		p2pCfg.cover = *peer.Cover
+	}
+	if harnessOverride != "" {
+		p2pCfg.runtime = harnessOverride
+	}
+	if p2pCfg.runtime == "" {
+		p2pCfg.runtime = "hermes"
+	}
+	if cwdOverride != "" {
+		p2pCfg.cwd = cwdOverride
+	}
+	if p2pCfg.cwd == "" {
+		p2pCfg.cwd = "."
+	}
+
+	// Default P2P Tier 1 keeps OTA enabled unless --no-ota is passed;
+	// Tier 2 (Tor) strictly disables OTA to preserve P-CERT Tier 2 isolation.
+	var ota p2pOTA
+	if !req.noOTA && !isTier2 {
+		ota = newDefaultP2POTA()
+	}
+	return runP2PWithConfig(ctx, p2pCfg, ota, in, out, errw)
 }
 
 // runVerifyCommand runs `geminus verify`: proves the compiled P2P stack out of

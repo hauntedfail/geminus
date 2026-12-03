@@ -120,12 +120,27 @@ func (a *App) offers(p Persona) string {
 
 func (a *App) personaOptions() (title string, opts []option) {
 	title = "Personas (Honcho workspace " + oneLine(a.Profile.Workspace) + ")"
+	p2pSet := a.p2pPeerSet()
+	seen := map[string]bool{}
 	for _, p := range a.personas {
+		seen[p.Name] = true
 		text := fmt.Sprintf("%-13s  %s", p.Tag(), a.offers(p))
+		if p2pSet[p.Name] {
+			text += "  [P2P]"
+		}
 		if p.Name == a.defaults.Persona {
 			text += "  (default)"
 		}
 		opts = append(opts, option{key: p.Name, text: text})
+	}
+	for name := range p2pSet {
+		if seen[name] {
+			continue
+		}
+		opts = append(opts, option{key: name, text: "REMOTE         P2P peer  [P2P]"})
+	}
+	if len(p2pSet) > 0 {
+		sort.Slice(opts, func(i, j int) bool { return opts[i].key < opts[j].key })
 	}
 	return title, opts
 }

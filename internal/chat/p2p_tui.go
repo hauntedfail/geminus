@@ -97,7 +97,10 @@ func startP2PLive(
 			}
 		}()
 	}
+	ir := newInputReader(inFile)
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		defer close(lineCh)
 		var parser keyParser
 		buf := make([]byte, 4096)
@@ -107,7 +110,7 @@ func startP2PLive(
 				return
 			default:
 			}
-			n, rerr := inFile.Read(buf)
+			n, rerr := ir.Read(buf)
 			select {
 			case <-done:
 				return
@@ -130,7 +133,11 @@ func startP2PLive(
 		}
 		stopped = true
 		close(done)
-		cancelInputRead(inFile)
+		ir.Close()
+		select {
+		case <-readerDone:
+		case <-time.After(250 * time.Millisecond):
+		}
 		lv.close()
 		restore()
 		cancel()

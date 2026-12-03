@@ -50,12 +50,15 @@ type p2pConfig struct {
 	model       string
 	effort      string
 	mode        string
-	postHuman   bool
-	clawd       bool
-	knownPeers  []string
-	saveUI      func(postHuman, clawd *bool) error
-	timeout     time.Duration
-	turnTimeout time.Duration
+	postHuman       bool
+	clawd           bool
+	knownPeers      []string
+	listPeers       func(context.Context) []peerEntry
+	allowLegacyHint bool
+	saveUI          func(postHuman, clawd *bool) error
+	timeout         time.Duration
+	turnTimeout     time.Duration
+	sharedLines     <-chan string
 }
 
 // p2pOTA is an optional callback bridge supplied only in default Tier 1 P2P
@@ -317,7 +320,11 @@ func runP2PWithConfig(ctx context.Context, cfg p2pConfig, ota p2pOTA, in io.Read
 	bearer, err := dialP2PBearer(hsCtx, cfg, localID, peerPub)
 	if err != nil {
 		hsCancel()
-		fmt.Fprintf(errw, "geminus: p2p: dial bearer: %v\n", err)
+		if cfg.allowLegacyHint && cfg.peerName != "" {
+			fmt.Fprintf(errw, "geminus: p2p: dial bearer: %v (fail-closed; retry or run: geminus --legacy-honcho %s)\n", err, sanitize(cfg.peerName))
+		} else {
+			fmt.Fprintf(errw, "geminus: p2p: dial bearer: %v\n", err)
+		}
 		return 1, ""
 	}
 	defer func() { _ = bearer.Close() }()
@@ -325,10 +332,14 @@ func runP2PWithConfig(ctx context.Context, cfg p2pConfig, ota p2pOTA, in io.Read
 	ep, err := p2p.DialSession(hsCtx, bearer, localID, peerPub, tier, store)
 	hsCancel()
 	if err != nil {
+		hint := ""
+		if cfg.allowLegacyHint && cfg.peerName != "" {
+			hint = fmt.Sprintf(" (fail-closed; retry or run: geminus --legacy-honcho %s)", sanitize(cfg.peerName))
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			fmt.Fprintf(errw, "geminus: p2p: handshake timed out after %s: %v\n", cfg.timeout, err)
+			fmt.Fprintf(errw, "geminus: p2p: handshake timed out after %s: %v%s\n", cfg.timeout, err, hint)
 		} else {
-			fmt.Fprintf(errw, "geminus: p2p: handshake failed: %v\n", err)
+			fmt.Fprintf(errw, "geminus: p2p: handshake failed: %v%s\n", err, hint)
 		}
 		return 1, ""
 	}
@@ -364,7 +375,7 @@ func runP2PWithConfig(ctx context.Context, cfg p2pConfig, ota p2pOTA, in io.Read
 	if code, nextPeer, usedLive := runP2PLive(runCtx, ep, ownerPriv, cfg, tier, store, ota, in, out, errw); usedLive {
 		return code, nextPeer
 	}
-	return runP2PLoop(runCtx, ep, ownerPriv, cfg, tier, store, ota, in, out, errw), ""
+	return runP2PLoop(runCtx, ep, ownerPriv, cfg, tier, store, ota, in, out, errw)
 }
 
 func runP2PLoop(
@@ -377,7 +388,7 @@ func runP2PLoop(
 	ota p2pOTA,
 	in io.Reader,
 	out, errw io.Writer,
-) int {
+) (int, string) {
 	fp := ep.RemotePub.Fingerprint()
 	peerShort := hex.EncodeToString(fp[:8])
 	tierLabel := p2pTierLabel(tier)
@@ -408,7 +419,10 @@ func runP2PLoop(
 		otaTick = otaTicker.C
 	}
 
-	lines := readLines(in)
+	lines := cfg.sharedLines
+	if lines == nil {
+		lines = readLines(in)
+	}
 	interactive := isTerminal(in)
 	turnTimeout := cfg.turnTimeout
 	if turnTimeout <= 0 {
@@ -425,7 +439,7 @@ func runP2PLoop(
 			if interactive {
 				fmt.Fprintln(out)
 			}
-			return 0
+			return 0, ""
 		case <-otaTick:
 			if ota != nil {
 				if newer, auto := ota.CheckNewer(ctx); newer != "" && newer != lastNotified {
@@ -442,7 +456,7 @@ func runP2PLoop(
 			continue
 		case rawLine, ok = <-lines:
 			if !ok {
-				return 0
+				return 0, ""
 			}
 		}
 
@@ -453,7 +467,14 @@ func runP2PLoop(
 		switch {
 		case line == "/quit" || line == "/exit":
 			fmt.Fprintln(out, "p2p session closed")
-			return 0
+			return 0, ""
+		case line == "/persona" || line == "/personas" || strings.HasPrefix(line, "/persona ") || strings.HasPrefix(line, "/personas "):
+			if nextPeer, handled := handleP2PLinePersona(ctx, line, cfg, out); handled {
+				if nextPeer != "" {
+					return 0, nextPeer
+				}
+				continue
+			}
 		case line == "/proof":
 			fmt.Fprintln(out, ep.SecurityProof(ownerPub).FormatDetailed())
 			continue
@@ -488,7 +509,7 @@ func runP2PLoop(
 			}
 			continue
 		case line == "/help":
-			fmt.Fprintln(out, "p2p commands: /proof, /status, /runtime [name], /model [name|reset], /effort [level|reset], /mode [auto|read-only|accept-edits|bypass|manual], /cwd [path], /update [status|channel|pin|unpin|versions|auto], /new [session-id], /quit, /help")
+			fmt.Fprintln(out, "p2p commands: /persona [NAME], /proof, /status, /runtime [name], /model [name|reset], /effort [level|reset], /mode [auto|read-only|accept-edits|bypass|manual], /cwd [path], /update [status|channel|pin|unpin|versions|auto], /new [session-id], /quit, /help")
 			continue
 		case line == "/new" || strings.HasPrefix(line, "/new "):
 			arg := strings.TrimSpace(strings.TrimPrefix(line, "/new"))
@@ -537,7 +558,7 @@ func runP2PLoop(
 				fmt.Fprintf(errw, "geminus: p2p: %v\n", err)
 			}
 			if errors.Is(err, p2pwire.ErrFailClosed) || ctx.Err() != nil {
-				return 1
+				return 1, ""
 			}
 			continue
 		}
