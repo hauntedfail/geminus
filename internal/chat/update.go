@@ -172,6 +172,10 @@ func (a *App) slashUpdateCmd(arg string) error {
 	if err := a.saveDefaults(d); err != nil {
 		return err
 	}
+	if cfg := a.localConfig(); cfg.AutoUpdate != nil {
+		cfg.AutoUpdate = d.AutoUpdate
+		_ = a.setLocalConfig(cfg)
+	}
 	a.Out.line(said + " (saved in Honcho)")
 	if a.autoUpdateEnabled() {
 		a.checkAndAutoUpdateNow()

@@ -246,6 +246,10 @@ func (a *App) applyConfigChoice(choice string) (note string, updated bool, err e
 		if err := a.saveDefaults(d); err != nil {
 			return "", false, err
 		}
+		if cfg := a.localConfig(); cfg.AutoUpdate != nil {
+			cfg.AutoUpdate = &next
+			_ = a.setLocalConfig(cfg)
+		}
 		if next {
 			a.checkAndAutoUpdateNow()
 		}

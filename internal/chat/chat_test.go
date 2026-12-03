@@ -80,7 +80,10 @@ type world struct {
 func newWorld(t *testing.T) *world {
 	t.Helper()
 	// geminus must not write files: any attempt would land in these.
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv(profile.EnvHermesHome, "")
+	t.Setenv(profile.EnvLocalConfig, "")
 	w := &world{t: t, screen: &screen{}, errs: &bytes.Buffer{}, interrupt: make(chan os.Signal, 1),
 		offline: map[string]bool{}, stop: make(chan struct{})}
 	w.srv = honchotest.New("h1karu", "sibyl", "vvx", "chrome", "mirai")
