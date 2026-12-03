@@ -56,7 +56,7 @@ func serveEndpointTurns(
 	serveLoop bool,
 	turnTimeout time.Duration,
 	onTurnTimeout func(),
-	handler TurnHandler,
+	handler InteractiveTurnHandler,
 ) error {
 	for {
 		turnCtx := ctx
@@ -68,7 +68,7 @@ func serveEndpointTurns(
 				stopTurn = context.AfterFunc(turnCtx, onTurnTimeout)
 			}
 		}
-		err := ep.ServeOneTurn(turnCtx, ownerPubs, p2pcrypto.DefaultCoalesceWindow, emitCover, handler)
+		err := ep.ServeOneTurnInteractive(turnCtx, ownerPubs, p2pcrypto.DefaultCoalesceWindow, emitCover, handler)
 		if stopTurn != nil {
 			stopTurn()
 		}
@@ -149,9 +149,9 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 		defer func() { _ = worker.Close() }()
 	}
 
-	handler := func(tctx context.Context, p p2pwire.PromptEnvelope, emit func(string)) (string, error) {
+	handler := func(tctx context.Context, p p2pwire.PromptEnvelope, emit func(string), askOwner AskCallback) (string, error) {
 		if worker != nil {
-			return worker.Execute(tctx, p, emit)
+			return worker.ExecuteInteractive(tctx, p, emit, askOwner)
 		}
 		if *echoCmd != "" {
 			cmd := exec.CommandContext(tctx, "/bin/sh", "-c", *echoCmd)
@@ -190,7 +190,7 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 		defer func() { _ = udpEP.Close() }()
 		fmt.Fprintf(stdout, "READY UDP %s\n", udpEP.LocalAddr().String())
 		if *serveLoop {
-			return serveSharedBearerSessions(ctx, udpEP, localID, allowedPeers, tier, store, ownerPubs, *emitCover, newMsg1ReplayGuard(msg1ReplayCapacity), handler)
+			return serveSharedBearerSessionsInteractive(ctx, udpEP, localID, allowedPeers, tier, store, ownerPubs, *emitCover, newMsg1ReplayGuard(msg1ReplayCapacity), handler)
 		}
 		bearer = udpEP
 	} else {
@@ -203,7 +203,7 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 			return err
 		}
 		if *serveLoop {
-			return runCLIRelayServeNode(ctx, *relayURL, slotOut, slotIn, localID, allowedPeers, tier, store, ownerPubs, *emitCover, handler, stdout)
+			return runCLIRelayServeNodeInteractive(ctx, *relayURL, slotOut, slotIn, localID, allowedPeers, tier, store, ownerPubs, *emitCover, handler, stdout)
 		}
 		rc, err := DialRelay1HopContext(ctx, *relayURL, nil, slotOut, slotIn)
 		if err != nil {
@@ -232,7 +232,7 @@ func runCLITCPNode(
 	emitCover bool,
 	serveLoop bool,
 	connTimeout time.Duration,
-	handler TurnHandler,
+	handler InteractiveTurnHandler,
 	stdout io.Writer,
 ) error {
 	ln, err := net.Listen("tcp", tcpListen)

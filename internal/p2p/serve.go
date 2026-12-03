@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -71,9 +73,21 @@ func (g *msg1ReplayGuard) Record(msg1 []byte) {
 }
 
 type managedSession struct {
-	ep     *Endpoint
-	queue  chan *p2pcrypto.DecodedFrame
-	cancel context.CancelFunc
+	ep      *Endpoint
+	queue   chan *p2pcrypto.DecodedFrame
+	answers chan *p2pcrypto.DecodedFrame
+	cancel  context.CancelFunc
+}
+
+func isAnswerFrame(payload []byte) bool {
+	var probe struct {
+		RequestID string `json:"request_id"`
+		Payload   string `json:"payload"`
+	}
+	if err := json.Unmarshal(payload, &probe); err != nil {
+		return false
+	}
+	return strings.TrimSpace(probe.RequestID) != "" && probe.Payload == ""
 }
 
 // serveSharedBearerSessions runs a persistent --serve responder loop over a
@@ -92,6 +106,23 @@ func serveSharedBearerSessions(
 	emitCover bool,
 	replay *msg1ReplayGuard,
 	handler TurnHandler,
+) error {
+	return serveSharedBearerSessionsInteractive(ctx, bearer, localID, allowedPeers, tier, store, ownerPubs, emitCover, replay, func(tctx context.Context, prompt p2pwire.PromptEnvelope, emitDelta func(string), _ AskCallback) (string, error) {
+		return handler(tctx, prompt, emitDelta)
+	})
+}
+
+func serveSharedBearerSessionsInteractive(
+	ctx context.Context,
+	bearer FrameConn,
+	localID *p2pcrypto.PeerIdentity,
+	allowedPeers []p2pcrypto.PeerPublic,
+	tier p2pwire.TransportMode,
+	store *p2pwire.LocalStore,
+	ownerPubs []ed25519.PublicKey,
+	emitCover bool,
+	replay *msg1ReplayGuard,
+	handler InteractiveTurnHandler,
 ) error {
 	udp, isUDP := bearer.(*UDPPeerEndpoint)
 	if isUDP {
@@ -114,9 +145,10 @@ func serveSharedBearerSessions(
 	startSession := func(ep *Endpoint) *managedSession {
 		epCtx, epCancel := context.WithCancel(sessCtx)
 		ms := &managedSession{
-			ep:     ep,
-			queue:  make(chan *p2pcrypto.DecodedFrame, sessionTurnQueueDepth),
-			cancel: epCancel,
+			ep:      ep,
+			queue:   make(chan *p2pcrypto.DecodedFrame, sessionTurnQueueDepth),
+			answers: make(chan *p2pcrypto.DecodedFrame, sessionTurnQueueDepth),
+			cancel:  epCancel,
 		}
 		workers.Add(1)
 		go func() {
@@ -129,7 +161,7 @@ func serveSharedBearerSessions(
 					if dec == nil {
 						return
 					}
-					turnErr := ms.ep.serveDecodedTurn(epCtx, dec, ownerPubs, p2pcrypto.DefaultCoalesceWindow, emitCover, handler)
+					turnErr := ms.ep.serveDecodedTurnInteractive(epCtx, dec, ownerPubs, p2pcrypto.DefaultCoalesceWindow, emitCover, ms.answers, handler)
 					if turnErr != nil && epCtx.Err() == nil && (errors.Is(turnErr, p2pwire.ErrFailClosed) || errors.Is(turnErr, ErrClosed)) {
 						select {
 						case fatalErrCh <- turnErr:
@@ -180,10 +212,14 @@ func serveSharedBearerSessions(
 					udp.commitRemoteAddr(udpSrc)
 				}
 				if dec.Kind != p2pcrypto.FrameKindCover {
+					targetCh := ms.queue
+					if isAnswerFrame(dec.Payload) {
+						targetCh = ms.answers
+					}
 					select {
-					case ms.queue <- dec:
+					case targetCh <- dec:
 					default:
-						// Session queue saturated; drop oldest backpressure gracefully.
+						// Session queue saturated; drop backpressure gracefully.
 					}
 				}
 				break
@@ -244,6 +280,24 @@ func runCLIRelayServeNode(
 	handler TurnHandler,
 	stdout io.Writer,
 ) error {
+	return runCLIRelayServeNodeInteractive(ctx, relayURL, slotOut, slotIn, localID, allowedPeers, tier, store, ownerPubs, emitCover, func(tctx context.Context, prompt p2pwire.PromptEnvelope, emitDelta func(string), _ AskCallback) (string, error) {
+		return handler(tctx, prompt, emitDelta)
+	}, stdout)
+}
+
+func runCLIRelayServeNodeInteractive(
+	ctx context.Context,
+	relayURL string,
+	slotOut, slotIn [RelaySlotSize]byte,
+	localID *p2pcrypto.PeerIdentity,
+	allowedPeers []p2pcrypto.PeerPublic,
+	tier p2pwire.TransportMode,
+	store *p2pwire.LocalStore,
+	ownerPubs []ed25519.PublicKey,
+	emitCover bool,
+	handler InteractiveTurnHandler,
+	stdout io.Writer,
+) error {
 	replay := newMsg1ReplayGuard(msg1ReplayCapacity)
 	announced := false
 	backoff := relayReconnectMinDelay
@@ -278,7 +332,7 @@ func runCLIRelayServeNode(
 			fmt.Fprintf(stdout, "READY RELAY\n")
 			announced = true
 		}
-		err = serveSharedBearerSessions(ctx, rc, localID, allowedPeers, tier, store, ownerPubs, emitCover, replay, handler)
+		err = serveSharedBearerSessionsInteractive(ctx, rc, localID, allowedPeers, tier, store, ownerPubs, emitCover, replay, handler)
 		_ = rc.Close()
 		if ctx.Err() != nil {
 			return nil

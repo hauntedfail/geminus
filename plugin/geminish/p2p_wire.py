@@ -84,3 +84,57 @@ def verify_prompt_for_target(
         if len(pub) == 32 and verify_ed25519(pub, msg, sig_bytes):
             return True, ""
     return False, "ed25519 signature verification failed"
+
+
+def answer_signing_input(envelope: dict[str, Any]) -> bytes:
+    """Build the canonical SHA-256 signing digest matching Go `answerSigningInput`."""
+    parts = [
+        str(int(envelope.get("v", 0))),
+        str(envelope.get("target_peer_pubkey", "")).strip().lower(),
+        _digest_hex(str(envelope.get("session_id", ""))),
+        _digest_hex(str(envelope.get("turn_nonce", ""))),
+        _digest_hex(str(envelope.get("request_id", ""))),
+        _digest_hex(str(envelope.get("decision", ""))),
+        str(int(envelope.get("ts", 0))),
+    ]
+    h = hashlib.sha256()
+    h.update(OWNER_ANSWER_DOMAIN)
+    h.update("|".join(parts).encode("utf-8"))
+    return h.digest()
+
+
+def verify_answer_for_target(
+    envelope: dict[str, Any],
+    local_peer_pub: bytes,
+    owner_pubs: Sequence[bytes],
+) -> tuple[bool, str]:
+    """Verify owner Ed25519 signature AND target_peer_pubkey binding on AnswerEnvelope."""
+    if not isinstance(envelope, dict) or envelope.get("v") != 1:
+        return False, "invalid answer envelope version"
+    if len(local_peer_pub) != 32 or not owner_pubs:
+        return False, "invalid key material"
+    session_id = str(envelope.get("session_id", "")).strip()
+    request_id = str(envelope.get("request_id", "")).strip()
+    if not session_id or not request_id:
+        return False, "missing session_id or request_id"
+    target_hex = str(envelope.get("target_peer_pubkey", "")).strip().lower()
+    try:
+        target_bytes = bytes.fromhex(target_hex)
+    except ValueError:
+        return False, "invalid target_peer_pubkey hex"
+    if len(target_bytes) != 32:
+        return False, "invalid target_peer_pubkey length"
+    if target_bytes != local_peer_pub:
+        return False, "target_peer_pubkey mismatch (cross-peer redirection blocked)"
+    sig_hex = str(envelope.get("owner_sig", "")).strip()
+    try:
+        sig_bytes = bytes.fromhex(sig_hex)
+    except ValueError:
+        return False, "invalid signature hex"
+    if len(sig_bytes) != 64:
+        return False, "invalid signature length"
+    msg = answer_signing_input(envelope)
+    for pub in owner_pubs:
+        if len(pub) == 32 and verify_ed25519(pub, msg, sig_bytes):
+            return True, ""
+    return False, "ed25519 signature verification failed"

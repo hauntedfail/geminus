@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -228,11 +229,26 @@ func (e *Endpoint) RecvEncrypted(ctx context.Context) (*p2pcrypto.DecodedFrame, 
 	}
 }
 
+// AskCallback is invoked by an interactive bridge handler when a remote agent
+// needs owner approval or an answer to a structured question mid-turn.
+// It sends a peer-signed PeerRecord{Kind: "ask"} and returns the verified
+// owner-signed AnswerEnvelope.
+type AskCallback func(ctx context.Context, ask p2pwire.AskPayload) (p2pwire.AnswerEnvelope, error)
+
+// ClientAskHandler is invoked on the client side when a peer-signed ask record
+// arrives mid-turn. It returns the owner's decision string (choice or JSON answers)
+// to be signed in AnswerEnvelope.
+type ClientAskHandler func(ctx context.Context, ask p2pwire.AskPayload) (string, error)
+
 // TurnHandler runs on the bridge peer after canonical Ed25519 owner-authority
 // and target_peer_pubkey verification succeeds. Calling emitDelta pushes
 // coalesced real-time token deltas; returning finalText emits the authoritative
 // signed final output record.
 type TurnHandler func(ctx context.Context, prompt p2pwire.PromptEnvelope, emitDelta func(string)) (string, error)
+
+// InteractiveTurnHandler extends TurnHandler with bidirectional mid-turn owner
+// asks (both tool permissions and general agent questions).
+type InteractiveTurnHandler func(ctx context.Context, prompt p2pwire.PromptEnvelope, emitDelta func(string), askOwner AskCallback) (string, error)
 
 // ServeOneTurn receives one owner-signed PromptEnvelope, strictly enforces
 // target_peer_pubkey binding, persists to encrypted LocalStore (if configured),
@@ -245,11 +261,24 @@ func (e *Endpoint) ServeOneTurn(
 	emitCover bool,
 	handler TurnHandler,
 ) error {
+	return e.ServeOneTurnInteractive(ctx, ownerPubs, coalesceWindow, emitCover, func(tctx context.Context, prompt p2pwire.PromptEnvelope, emitDelta func(string), _ AskCallback) (string, error) {
+		return handler(tctx, prompt, emitDelta)
+	})
+}
+
+// ServeOneTurnInteractive serves one turn with bidirectional ask/answer support.
+func (e *Endpoint) ServeOneTurnInteractive(
+	ctx context.Context,
+	ownerPubs []ed25519.PublicKey,
+	coalesceWindow time.Duration,
+	emitCover bool,
+	handler InteractiveTurnHandler,
+) error {
 	dec, err := e.RecvEncrypted(ctx)
 	if err != nil {
 		return err
 	}
-	return e.serveDecodedTurn(ctx, dec, ownerPubs, coalesceWindow, emitCover, handler)
+	return e.serveDecodedTurnInteractive(ctx, dec, ownerPubs, coalesceWindow, emitCover, nil, handler)
 }
 
 func (e *Endpoint) serveDecodedTurn(
@@ -259,6 +288,20 @@ func (e *Endpoint) serveDecodedTurn(
 	coalesceWindow time.Duration,
 	emitCover bool,
 	handler TurnHandler,
+) error {
+	return e.serveDecodedTurnInteractive(ctx, dec, ownerPubs, coalesceWindow, emitCover, nil, func(tctx context.Context, prompt p2pwire.PromptEnvelope, emitDelta func(string), _ AskCallback) (string, error) {
+		return handler(tctx, prompt, emitDelta)
+	})
+}
+
+func (e *Endpoint) serveDecodedTurnInteractive(
+	ctx context.Context,
+	dec *p2pcrypto.DecodedFrame,
+	ownerPubs []ed25519.PublicKey,
+	coalesceWindow time.Duration,
+	emitCover bool,
+	answersCh <-chan *p2pcrypto.DecodedFrame,
+	handler InteractiveTurnHandler,
 ) error {
 	if dec.StreamClass != p2pwire.StreamInteractive {
 		return errors.New("p2p: unexpected stream class for turn")
@@ -276,38 +319,106 @@ func (e *Endpoint) serveDecodedTurn(
 		}
 	}
 
+	var sendMu sync.Mutex
 	var seq uint64
+	sendRecord := func(rec p2pwire.PeerRecord) error {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		seq++
+		rec.Seq = seq
+		signed, err := p2pwire.SignPeerRecord(e.LocalID.SignPriv, rec)
+		if err != nil {
+			return err
+		}
+		if rec.Final && e.Store != nil {
+			if err := e.Store.Append(prompt.SessionID, signed); err != nil {
+				return err
+			}
+		}
+		raw, err := p2pwire.MarshalJSON(signed)
+		if err != nil {
+			return err
+		}
+		return e.SendEncrypted(ctx, p2pwire.StreamInteractive, p2pcrypto.FrameKindData, raw)
+	}
+
 	sendErrCh := make(chan error, 1)
 	coal := p2pcrypto.NewStreamCoalescer(coalesceWindow, emitCover, func(b p2pcrypto.CoalescedBatch) error {
 		if b.Cover {
+			sendMu.Lock()
+			defer sendMu.Unlock()
 			return e.SendEncrypted(ctx, p2pwire.StreamInteractive, p2pcrypto.FrameKindCover, nil)
 		}
-		seq++
 		body, _ := json.Marshal(map[string]string{"delta": string(b.Data)})
-		rec, err := p2pwire.SignPeerRecord(e.LocalID.SignPriv, p2pwire.PeerRecord{
+		return sendRecord(p2pwire.PeerRecord{
 			Kind:      "stream_delta",
 			SessionID: prompt.SessionID,
 			TurnNonce: prompt.TurnNonce,
-			Seq:       seq,
 			Final:     false,
 			OK:        true,
 			Body:      body,
 			Timestamp: time.Now().Unix(),
 		})
-		if err != nil {
-			return err
-		}
-		raw, err := p2pwire.MarshalJSON(rec)
-		if err != nil {
-			return err
-		}
-		return e.SendEncrypted(ctx, p2pwire.StreamInteractive, p2pcrypto.FrameKindData, raw)
 	})
 	coal.Start()
 
+	askOwner := func(askCtx context.Context, ask p2pwire.AskPayload) (p2pwire.AnswerEnvelope, error) {
+		if strings.TrimSpace(ask.RequestID) == "" {
+			return p2pwire.AnswerEnvelope{}, p2pwire.ErrInvalidEnvelope
+		}
+		body, err := json.Marshal(ask)
+		if err != nil {
+			return p2pwire.AnswerEnvelope{}, err
+		}
+		if err := sendRecord(p2pwire.PeerRecord{
+			Kind:      "ask",
+			SessionID: prompt.SessionID,
+			TurnNonce: prompt.TurnNonce,
+			Final:     false,
+			OK:        true,
+			Body:      body,
+			Timestamp: time.Now().Unix(),
+		}); err != nil {
+			return p2pwire.AnswerEnvelope{}, err
+		}
+		for {
+			var ansFrame *p2pcrypto.DecodedFrame
+			if answersCh != nil {
+				select {
+				case <-askCtx.Done():
+					return p2pwire.AnswerEnvelope{}, askCtx.Err()
+				case <-ctx.Done():
+					return p2pwire.AnswerEnvelope{}, ctx.Err()
+				case f, ok := <-answersCh:
+					if !ok || f == nil {
+						return p2pwire.AnswerEnvelope{}, ErrClosed
+					}
+					ansFrame = f
+				}
+			} else {
+				var rerr error
+				ansFrame, rerr = e.RecvEncrypted(askCtx)
+				if rerr != nil {
+					return p2pwire.AnswerEnvelope{}, rerr
+				}
+			}
+			var ans p2pwire.AnswerEnvelope
+			if err := json.Unmarshal(ansFrame.Payload, &ans); err != nil {
+				continue
+			}
+			if err := p2pwire.VerifyAnswerForTarget(ans, e.LocalID.SignPub, ownerPubs); err != nil {
+				return p2pwire.AnswerEnvelope{}, err
+			}
+			if ans.SessionID != prompt.SessionID || ans.TurnNonce != prompt.TurnNonce || ans.RequestID != ask.RequestID {
+				continue
+			}
+			return ans, nil
+		}
+	}
+
 	finalText, runErr := handler(ctx, prompt, func(delta string) {
 		coal.Push([]byte(delta))
-	})
+	}, askOwner)
 	if err := coal.Close(); err != nil {
 		select {
 		case sendErrCh <- err:
@@ -320,35 +431,20 @@ func (e *Endpoint) serveDecodedTurn(
 	default:
 	}
 
-	seq++
 	okFlag := runErr == nil
 	if runErr != nil && finalText == "" {
 		finalText = runErr.Error()
 	}
 	body, _ := json.Marshal(map[string]string{"text": finalText})
-	finalRec, err := p2pwire.SignPeerRecord(e.LocalID.SignPriv, p2pwire.PeerRecord{
+	return sendRecord(p2pwire.PeerRecord{
 		Kind:      "output",
 		SessionID: prompt.SessionID,
 		TurnNonce: prompt.TurnNonce,
-		Seq:       seq,
 		Final:     true,
 		OK:        okFlag,
 		Body:      body,
 		Timestamp: time.Now().Unix(),
 	})
-	if err != nil {
-		return err
-	}
-	if e.Store != nil {
-		if err := e.Store.Append(prompt.SessionID, finalRec); err != nil {
-			return err
-		}
-	}
-	raw, err := p2pwire.MarshalJSON(finalRec)
-	if err != nil {
-		return err
-	}
-	return e.SendEncrypted(ctx, p2pwire.StreamInteractive, p2pcrypto.FrameKindData, raw)
 }
 
 // SendPromptAndRecv signs a PromptEnvelope canonically to e.RemotePub.SignPub,
@@ -359,6 +455,19 @@ func (e *Endpoint) SendPromptAndRecv(
 	ownerPriv ed25519.PrivateKey,
 	prompt p2pwire.PromptEnvelope,
 	onDelta func(string),
+) (string, error) {
+	return e.SendPromptAndRecvInteractive(ctx, ownerPriv, prompt, onDelta, nil)
+}
+
+// SendPromptAndRecvInteractive executes one P2P turn while handling any
+// peer-signed mid-turn ask records (both tool permissions and general agent
+// questions) by invoking onAsk and returning an owner-signed AnswerEnvelope.
+func (e *Endpoint) SendPromptAndRecvInteractive(
+	ctx context.Context,
+	ownerPriv ed25519.PrivateKey,
+	prompt p2pwire.PromptEnvelope,
+	onDelta func(string),
+	onAsk ClientAskHandler,
 ) (string, error) {
 	signed, err := p2pwire.SignPrompt(ownerPriv, e.RemotePub.SignPub, prompt)
 	if err != nil {
@@ -390,6 +499,43 @@ func (e *Endpoint) SendPromptAndRecv(
 			}
 			if json.Unmarshal(rec.Body, &d) == nil && onDelta != nil {
 				onDelta(d.Delta)
+			}
+		case "ask":
+			if rec.SessionID != prompt.SessionID || rec.TurnNonce != prompt.TurnNonce {
+				continue
+			}
+			var ask p2pwire.AskPayload
+			if err := json.Unmarshal(rec.Body, &ask); err != nil || strings.TrimSpace(ask.RequestID) == "" {
+				return "", p2pwire.ErrInvalidEnvelope
+			}
+			decision := "deny"
+			if onAsk != nil {
+				ans, askErr := onAsk(ctx, ask)
+				if askErr != nil {
+					if ctx.Err() != nil {
+						return "", ctx.Err()
+					}
+					decision = "deny"
+				} else if strings.TrimSpace(ans) != "" {
+					decision = ans
+				}
+			}
+			signedAns, err := p2pwire.SignAnswer(ownerPriv, e.RemotePub.SignPub, p2pwire.AnswerEnvelope{
+				SessionID: prompt.SessionID,
+				TurnNonce: prompt.TurnNonce,
+				RequestID: ask.RequestID,
+				Decision:  decision,
+				Timestamp: time.Now().Unix(),
+			})
+			if err != nil {
+				return "", err
+			}
+			ansRaw, err := p2pwire.MarshalJSON(signedAns)
+			if err != nil {
+				return "", err
+			}
+			if err := e.SendEncrypted(ctx, p2pwire.StreamInteractive, p2pcrypto.FrameKindData, ansRaw); err != nil {
+				return "", err
 			}
 		case "output":
 			var o struct {

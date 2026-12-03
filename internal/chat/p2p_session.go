@@ -512,9 +512,19 @@ func runP2PLoop(
 
 		turnCtx, turnCancel := context.WithTimeout(ctx, turnTimeout)
 		var streamed strings.Builder
-		reply, err := ep.SendPromptAndRecv(turnCtx, ownerPriv, prompt, func(delta string) {
+		peerLabel := cfg.peerName
+		if peerLabel == "" {
+			peerLabel = peerShort
+		}
+		reply, err := ep.SendPromptAndRecvInteractive(turnCtx, ownerPriv, prompt, func(delta string) {
 			streamed.WriteString(delta)
 			fmt.Fprint(out, delta)
+		}, func(askCtx context.Context, ask p2pwire.AskPayload) (string, error) {
+			if streamed.Len() > 0 && !strings.HasSuffix(streamed.String(), "\n") {
+				fmt.Fprintln(out)
+			}
+			decision, _ := promptAskInLineMode(askCtx, lines, out, peerLabel, ask)
+			return decision, nil
 		})
 		turnCancel()
 		if err != nil {

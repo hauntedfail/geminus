@@ -52,12 +52,28 @@ func renderPermissionMenu(in frameInput, m *selectMenu) frame {
 		if i == m.cursor {
 			prefix = "❯ "
 		}
-		f.rows = append(f.rows, row(fmt.Sprintf("%s%d. %s · %s", prefix, i+1, oneLine(item.label), oneLine(item.desc))))
+		box := ""
+		if m.cfg.multiSelect && !item.custom {
+			if m.selected[item.value] {
+				box = "[x] "
+			} else {
+				box = "[ ] "
+			}
+		}
+		descPart := ""
+		if d := oneLine(item.desc); d != "" {
+			descPart = " · " + d
+		}
+		f.rows = append(f.rows, row(fmt.Sprintf("%s%d. %s%s%s", prefix, i+1, box, oneLine(item.label), descPart)))
 	}
 	bottomRule := border("╰" + strings.Repeat("─", width-2) + "╯")
 	if in.v.clawd {
 		bottomRule = border(strings.Repeat("─", width))
 	}
-	f.rows = append(f.rows, bottomRule, pal.Dim(clipWidth("↑↓/j/k · number/hotkey · Enter · Esc dismiss", width)))
+	hint := "↑↓/j/k · number/hotkey · Enter · Esc dismiss"
+	if m.cfg.multiSelect {
+		hint = "↑↓/j/k · Space/number toggle · Enter submit · Esc cancel"
+	}
+	f.rows = append(f.rows, bottomRule, pal.Dim(clipWidth(hint, width)))
 	return f
 }

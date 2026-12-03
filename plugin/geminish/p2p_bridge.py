@@ -14,13 +14,14 @@ import inspect
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import sys
 import threading
 import time
 from typing import Any, Callable, Sequence, TextIO
 
-from .p2p_wire import verify_prompt_for_target
+from .p2p_wire import verify_answer_for_target, verify_prompt_for_target
 
 DEFAULT_TIMEOUT = 3600.0
 DEFAULT_MAX_REPLAY_ENTRIES = 10_000
@@ -170,10 +171,21 @@ def _output_envelope(
     return env
 
 
-def _invoke_runner(runner: Callable[..., Any], request: dict[str, Any], emit: Callable[[str], None]) -> tuple[int, str, str, str]:
+def _invoke_runner(
+    runner: Callable[..., Any],
+    request: dict[str, Any],
+    emit: Callable[[str], None],
+    ask: Callable[[dict[str, Any]], str] | None = None,
+) -> tuple[int, str, str, str]:
     params = list(inspect.signature(runner).parameters.values())
     pos = [p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
-    raw = runner(request, emit) if (any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params) or len(pos) >= 2) else runner(request)
+    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    if ask is not None and (has_varargs or len(pos) >= 3):
+        raw = runner(request, emit, ask)
+    elif has_varargs or len(pos) >= 2:
+        raw = runner(request, emit)
+    else:
+        raw = runner(request)
     if isinstance(raw, dict):
         code = int(raw["exit_code"]) if "exit_code" in raw else (0 if raw.get("ok") else 1) if raw.get("ok") is not None else (1 if raw.get("error") else 0)
         return code, str(raw.get("output") or ""), str(raw.get("error") or ""), str(raw.get("native") or "")
@@ -186,6 +198,8 @@ def _invoke_runner(runner: Callable[..., Any], request: dict[str, Any], emit: Ca
 def _execute_via_bridge(
     request: dict[str, Any], emit: Callable[[str], None], emit_event: Callable[[dict[str, Any]], None],
     *, timeout: float, native_sessions: dict[str, str] | None,
+    resident_sessions: dict[str, Any] | None = None,
+    ask_owner: Callable[[dict[str, Any]], str] | None = None,
 ) -> tuple[int, str, str, str]:
     from . import bridge
     from .stream_decode import probe_stream_json
@@ -213,6 +227,49 @@ def _execute_via_bridge(
     if extra is None:
         return 1, "", mode_err, ""
 
+    sid = request["session_id"]
+    native = native_sessions.get(sid) if native_sessions is not None else None
+
+    if harness.id == "claude" and ask_owner is not None:
+        from .resident import Resident
+
+        res_obj = resident_sessions.get(sid) if resident_sessions is not None else None
+        if res_obj is not None and not res_obj.matches_config(cwd=cwd, mode=mode, model=model, effort=effort):
+            native = res_obj.native or native
+            res_obj.stop()
+            if resident_sessions is not None:
+                resident_sessions.pop(sid, None)
+            res_obj = None
+        if res_obj is None:
+            res_obj = Resident(
+                binary=binary,
+                session=sid,
+                cwd=cwd,
+                ask=ask_owner,
+                emit=emit,
+                tool_line=lambda line: emit_event({"kind": "tool", "text": line, "tool": "tool", "detail": line, "ok": True}),
+                mode=mode,
+                model=model,
+                effort=effort,
+                native=native or "",
+                env=bridge.shell_env(),
+            )
+            res_obj.start()
+            if resident_sessions is not None:
+                resident_sessions[sid] = res_obj
+        else:
+            res_obj.ask = ask_owner
+            res_obj.emit = emit
+            res_obj.tool_line = lambda line: emit_event({"kind": "tool", "text": line, "tool": "tool", "detail": line, "ok": True})
+        ans = res_obj.turn(request["payload"], timeout=timeout)
+        if ans.native and native_sessions is not None:
+            native_sessions[sid] = ans.native
+        if resident_sessions is None:
+            res_obj.stop()
+        elif not res_obj.alive():
+            resident_sessions.pop(sid, None)
+        return (0, "", "", ans.native) if ans.ok else (_extract_exit_code(ans.detail), "", (ans.detail or "Claude Code failed"), ans.native)
+
     providers: set[str] = set()
     if harness.id == "hermes" and model:
         try:
@@ -224,8 +281,6 @@ def _execute_via_bridge(
     except bridge.CannotGoBack as exc:
         return 1, "", f"{harness.name} cannot reset {exc} in-session", ""
 
-    sid = request["session_id"]
-    native = native_sessions.get(sid) if native_sessions is not None else None
     tune = tuple(harness.tuning(model, effort))
     use_stream = probe_stream_json(harness.id, binary, env=bridge.shell_env())
 
@@ -248,7 +303,10 @@ def _execute_via_bridge(
 def verify_and_execute_prompt(
     envelope: dict[str, Any], local_peer_pub: bytes | bytearray | str, owner_pubs: Sequence[bytes | bytearray | str],
     *, runner: Callable[..., Any] | None = None, default_cwd: str | None = None, replay_guard: ReplayGuard | None = None,
-    on_delta: Callable[[dict[str, Any]], None] | None = None, native_sessions: dict[str, str] | None = None,
+    on_delta: Callable[[dict[str, Any]], None] | None = None,
+    on_ask: Callable[[dict[str, Any]], str] | None = None,
+    native_sessions: dict[str, str] | None = None,
+    resident_sessions: dict[str, Any] | None = None,
     timeout: float = DEFAULT_TIMEOUT, clock: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     """Strictly verify an owner-signed PromptEnvelope and execute it locally."""
@@ -297,24 +355,37 @@ def verify_and_execute_prompt(
             chunks.append(text)
             push_delta({"kind": "delta", "text": text})
 
+    def ask_owner(ask_payload: dict[str, Any]) -> str:
+        if on_ask is None:
+            return "deny"
+        enriched = dict(ask_payload)
+        enriched["session_id"] = sid
+        enriched["turn_nonce"] = nonce
+        return on_ask(enriched)
+
     try:
         if runner is not None:
-            code, direct_out, err_msg, native = _invoke_runner(runner, request, emit)
+            code, direct_out, err_msg, native = _invoke_runner(runner, request, emit, ask_owner if on_ask is not None else None)
         else:
-            code, direct_out, err_msg, native = _execute_via_bridge(request, emit, push_delta, timeout=timeout, native_sessions=native_sessions)
+            code, direct_out, err_msg, native = _execute_via_bridge(
+                request, emit, push_delta,
+                timeout=timeout, native_sessions=native_sessions,
+                resident_sessions=resident_sessions,
+                ask_owner=ask_owner if on_ask is not None else None,
+            )
     except Exception as exc:
         return _output_envelope(sid, nonce, exit_code=1, output="".join(chunks), error=f"runner failed: {exc.__class__.__name__}: {exc}", ts=int(clock()), deltas=deltas)
 
-    return _output_envelope(sid, nonce, exit_code=code, output="".join(chunks) or direct_out, error=err_msg, ts=int(clock()), deltas=deltas, native=native)
+    return _output_envelope(sid, nonce, exit_code=code, output=direct_out or "".join(chunks), error=err_msg, ts=int(clock()), deltas=deltas, native=native)
 
 
 def serve_stdio(
     local_peer_pub_hex: str | bytes, owner_pubs_hex: Sequence[str | bytes],
     *, stdin: TextIO | None = None, stdout: TextIO | None = None, runner: Callable[..., Any] | None = None,
     default_cwd: str | None = None, replay_state_path: str | Path | None = None,
-    timeout: float = DEFAULT_TIMEOUT, clock: Callable[[], float] = time.time,
+    timeout: float = DEFAULT_TIMEOUT, ask_timeout: float = 1800.0, clock: Callable[[], float] = time.time,
 ) -> int:
-    """Read one JSON PromptEnvelope per stdin line and stream JSONL delta/output events."""
+    """Read PromptEnvelopes and signed AnswerEnvelopes on stdin; stream delta/ask/output JSONL on stdout."""
     peer_bytes, owner_bytes = _normalize_keys(local_peer_pub_hex, owner_pubs_hex)
     if peer_bytes is None or not owner_bytes:
         print("geminish p2p-exec: invalid --local-peer-pub or --owner-pub hex", file=sys.stderr)
@@ -334,32 +405,117 @@ def serve_stdio(
         print(f"geminish p2p-exec: failed to load replay state: {exc}", file=sys.stderr)
         return 2
     native_sessions: dict[str, str] = {}
+    resident_sessions: dict[str, Any] = {}
+    write_lock = threading.Lock()
+    ask_lock = threading.Lock()
+    pending_asks: dict[str, dict[str, Any]] = {}
+    prompt_queue: queue.Queue[tuple[str | None, str | None]] = queue.Queue()
+    stdin_closed = threading.Event()
 
     def write_line(obj: dict[str, Any]) -> None:
-        out.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
-        out.flush()
+        with write_lock:
+            out.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+            out.flush()
 
-    for raw_line in inp:
-        line = raw_line.strip()
-        if not line:
-            continue
+    def handle_incoming_answer(raw_obj: dict[str, Any]) -> None:
+        raw_env = raw_obj.get("envelope")
+        env: dict[str, Any] = raw_env if isinstance(raw_env, dict) else raw_obj
+        ok, _reason = verify_answer_for_target(env, peer_bytes, owner_bytes)
+        if not ok:
+            return
+        req_id = str(env.get("request_id") or "").strip()
+        sid = str(env.get("session_id") or "").strip()
+        nonce = str(env.get("turn_nonce") or "").strip()
+        with ask_lock:
+            slot = pending_asks.get(req_id)
+            if slot is None:
+                return
+            if slot["session_id"] != sid or slot["turn_nonce"] != nonce:
+                return
+            slot["decision"] = str(env.get("decision") or "")
+            slot["event"].set()
+
+    def stdin_reader() -> None:
         try:
-            envelope = json.loads(line)
-        except ValueError as exc:
-            envelope = None
-            parse_err = f"invalid JSON prompt envelope: {exc}"
-        else:
-            parse_err = "" if isinstance(envelope, dict) else "invalid prompt envelope: expected JSON object"
-        if parse_err or not isinstance(envelope, dict):
-            err = _output_envelope("", "", exit_code=1, error=parse_err or "invalid prompt envelope: expected JSON object", ts=int(clock()))
-            err.pop("deltas", None)
-            write_line(err)
-            continue
-        res = verify_and_execute_prompt(
-            envelope, peer_bytes, owner_bytes, runner=runner, default_cwd=default_cwd,
-            replay_guard=guard, on_delta=write_line, native_sessions=native_sessions, timeout=timeout, clock=clock,
-        )
-        write_line({k: v for k, v in res.items() if k != "deltas"})
+            for raw_line in inp:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError as exc:
+                    prompt_queue.put((None, f"invalid JSON prompt envelope: {exc}"))
+                    continue
+                if not isinstance(obj, dict):
+                    prompt_queue.put((None, "invalid prompt envelope: expected JSON object"))
+                    continue
+                if obj.get("type") == "answer" or ("request_id" in obj and "decision" in obj and "payload" not in obj):
+                    handle_incoming_answer(obj)
+                    continue
+                prompt_queue.put((line, None))
+        finally:
+            stdin_closed.set()
+            with ask_lock:
+                for slot in pending_asks.values():
+                    slot["event"].set()
+            prompt_queue.put((None, "__EOF__"))
+
+    def on_ask(ask_payload: dict[str, Any]) -> str:
+        req_id = str(ask_payload.get("request_id") or "").strip()
+        sid = str(ask_payload.get("session_id") or "").strip()
+        nonce = str(ask_payload.get("turn_nonce") or "").strip()
+        if not req_id or stdin_closed.is_set():
+            return "deny"
+        ev = threading.Event()
+        slot = {"session_id": sid, "turn_nonce": nonce, "event": ev, "decision": "deny"}
+        with ask_lock:
+            pending_asks[req_id] = slot
+        try:
+            evt_out = {"type": "ask", "v": 1, "ts": int(clock()), **ask_payload}
+            write_line(evt_out)
+            wait_s = max(1.0, float(ask_timeout))
+            if ask_payload.get("deadline"):
+                rem = float(ask_payload["deadline"]) - float(clock())
+                if rem > 0:
+                    wait_s = min(wait_s, rem)
+                else:
+                    return "deny"
+            if not ev.wait(timeout=wait_s):
+                return "deny"
+            return str(slot.get("decision") or "deny")
+        finally:
+            with ask_lock:
+                pending_asks.pop(req_id, None)
+
+    reader_thread = threading.Thread(target=stdin_reader, daemon=True, name="p2p-exec-stdin")
+    reader_thread.start()
+
+    try:
+        while True:
+            raw_item, parse_err = prompt_queue.get()
+            if parse_err == "__EOF__":
+                break
+            if parse_err is not None or raw_item is None:
+                err = _output_envelope("", "", exit_code=1, error=parse_err or "invalid prompt envelope", ts=int(clock()))
+                err.pop("deltas", None)
+                write_line(err)
+                continue
+            envelope = json.loads(raw_item)
+            res = verify_and_execute_prompt(
+                envelope, peer_bytes, owner_bytes, runner=runner, default_cwd=default_cwd,
+                replay_guard=guard, on_delta=write_line, on_ask=on_ask,
+                native_sessions=native_sessions, resident_sessions=resident_sessions,
+                timeout=timeout, clock=clock,
+            )
+            write_line({k: v for k, v in res.items() if k != "deltas"})
+    finally:
+        for res_obj in list(resident_sessions.values()):
+            try:
+                res_obj.stop()
+            except Exception:
+                pass
+        resident_sessions.clear()
+        reader_thread.join(timeout=2.0)
     return 0
 
 

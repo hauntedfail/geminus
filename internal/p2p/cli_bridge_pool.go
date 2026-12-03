@@ -9,6 +9,24 @@ import (
 
 const maxBridgeSessionWorkers = 16
 
+type bridgeEvent struct {
+	Type          string                `json:"type"`
+	Kind          string                `json:"kind"`
+	Text          string                `json:"text"`
+	Output        string                `json:"output"`
+	Error         string                `json:"error"`
+	OK            bool                  `json:"ok"`
+	ExitCode      int                   `json:"exit_code"`
+	RequestID     string                `json:"request_id"`
+	Tool          string                `json:"tool"`
+	Question      string                `json:"question"`
+	Detail        string                `json:"detail"`
+	Choices       []string              `json:"choices"`
+	Questions     []p2pwire.AskQuestion `json:"questions"`
+	AllowFreeText bool                  `json:"allow_free_text"`
+	Deadline      int64                 `json:"deadline"`
+}
+
 // bridgeWorkerPool routes verified prompts to per-session bridgeWorker
 // instances so concurrent P2P terminals execute in parallel while preserving
 // each session's native agent continuity and sharing one replay guard.
@@ -80,11 +98,15 @@ func (p *bridgeWorkerPool) touchLocked(key string) {
 }
 
 func (p *bridgeWorkerPool) Execute(ctx context.Context, prompt p2pwire.PromptEnvelope, emit func(string)) (string, error) {
+	return p.ExecuteInteractive(ctx, prompt, emit, nil)
+}
+
+func (p *bridgeWorkerPool) ExecuteInteractive(ctx context.Context, prompt p2pwire.PromptEnvelope, emit func(string), askOwner AskCallback) (string, error) {
 	w := p.workerForSession(prompt.SessionID)
 	if w == nil {
 		return "", ErrClosed
 	}
-	return w.Execute(ctx, prompt, emit)
+	return w.ExecuteInteractive(ctx, prompt, emit, askOwner)
 }
 
 func (p *bridgeWorkerPool) Close() error {

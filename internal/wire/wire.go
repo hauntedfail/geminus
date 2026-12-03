@@ -244,6 +244,39 @@ func AskLabel(session, turn, request, question, choices string) string {
 	return fmt.Sprintf("geminus-ask:%s:%s:%s:%s:%s", session, turn, request, digest(question), digest(choices))
 }
 
+// QuestionsDigest returns a deterministic SHA-256 hex digest over structured
+// AskQuestion entries independent of JSON key order or whitespace.
+func QuestionsDigest(qs []AskQuestion) string {
+	if len(qs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, q := range qs {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "%s|%s|%s|%d|%d|",
+			digest(q.ID), digest(q.Header), digest(q.Question), bit(q.MultiSelect), bit(q.AllowOther))
+		for j, o := range q.Options {
+			if j > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, "%s:%s", digest(o.Label), digest(o.Description))
+		}
+	}
+	return digest(b.String())
+}
+
+// AskQuestionLabel binds a structured agent question (AskKind == "question")
+// to its turn, request id, text, choices, kind, and canonical QuestionsDigest.
+func AskQuestionLabel(session, turn, request, question, choices, askKind, questionsDigest string) string {
+	base := AskLabel(session, turn, request, question, choices)
+	if askKind == "" && questionsDigest == "" {
+		return base
+	}
+	return fmt.Sprintf("%s:%s:%s", base, digest(askKind), digest(questionsDigest))
+}
+
 // AnswerLabel binds the owner's answer to one permission question.
 func AnswerLabel(session, turn, request, human string) string {
 	return fmt.Sprintf("geminus-answer:%s:%s:%s:%s", session, turn, request, human)
@@ -377,10 +410,29 @@ type Message struct {
 	Phase  string `json:"phase,omitempty"`
 
 	// Ask / answer fields.
-	Request  string   `json:"request,omitempty"`
-	Tool     string   `json:"tool,omitempty"`
-	Choices  []string `json:"choices,omitempty"`
-	Deadline int64    `json:"deadline,omitempty"`
+	Request       string        `json:"request,omitempty"`
+	Tool          string        `json:"tool,omitempty"`
+	AskKind       string        `json:"ask_kind,omitempty"`
+	Choices       []string      `json:"choices,omitempty"`
+	Questions     []AskQuestion `json:"questions,omitempty"`
+	AllowFreeText bool          `json:"allow_free_text,omitempty"`
+	Deadline      int64         `json:"deadline,omitempty"`
+}
+
+// AskOption is one selectable choice inside a structured agent question.
+type AskOption struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// AskQuestion describes one structured agent-to-user question in Honcho metadata.
+type AskQuestion struct {
+	ID          string      `json:"id,omitempty"`
+	Header      string      `json:"header,omitempty"`
+	Question    string      `json:"question"`
+	Options     []AskOption `json:"options,omitempty"`
+	MultiSelect bool        `json:"multi_select,omitempty"`
+	AllowOther  bool        `json:"allow_other,omitempty"`
 }
 
 // Harness is one agent program a computer offers.

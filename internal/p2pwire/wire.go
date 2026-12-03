@@ -127,7 +127,7 @@ func VerifyPromptForTarget(p PromptEnvelope, localPeerPub ed25519.PublicKey, own
 	return ErrBadSignature
 }
 
-// AnswerEnvelope binds an owner's permission decision to one target peer and ask ID.
+// AnswerEnvelope binds an owner's permission or question decision to one target peer and ask ID.
 type AnswerEnvelope struct {
 	Version       int    `json:"v"`
 	TargetPeerPub string `json:"target_peer_pubkey"`
@@ -137,6 +137,59 @@ type AnswerEnvelope struct {
 	Decision      string `json:"decision"`
 	Timestamp     int64  `json:"ts"`
 	OwnerSigHex   string `json:"owner_sig"`
+}
+
+const (
+	AskKindPermission = "permission"
+	AskKindQuestion   = "question"
+)
+
+// AskOption is one selectable choice for an agent-to-user question.
+type AskOption struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// AskQuestion describes one structured question emitted by an agent tool
+// (such as Claude Code AskUserQuestion or Hermes clarify).
+type AskQuestion struct {
+	ID          string      `json:"id,omitempty"`
+	Header      string      `json:"header,omitempty"`
+	Question    string      `json:"question"`
+	Options     []AskOption `json:"options,omitempty"`
+	MultiSelect bool        `json:"multi_select,omitempty"`
+	AllowOther  bool        `json:"allow_other,omitempty"`
+}
+
+// AskPayload is carried inside PeerRecord{Kind: "ask"}.Body for both
+// tool permission prompts and general agent-to-user questions.
+type AskPayload struct {
+	RequestID     string        `json:"request_id"`
+	Kind          string        `json:"kind,omitempty"`
+	Tool          string        `json:"tool,omitempty"`
+	Question      string        `json:"question,omitempty"`
+	Detail        string        `json:"detail,omitempty"`
+	Choices       []string      `json:"choices,omitempty"`
+	Questions     []AskQuestion `json:"questions,omitempty"`
+	AllowFreeText bool          `json:"allow_free_text,omitempty"`
+	Deadline      int64         `json:"deadline,omitempty"`
+}
+
+// EffectiveKind returns AskKindQuestion when structured questions or free-text
+// input are requested, otherwise AskKindPermission.
+func (a AskPayload) EffectiveKind() string {
+	k := strings.ToLower(strings.TrimSpace(a.Kind))
+	if k == AskKindQuestion || len(a.Questions) > 0 || a.AllowFreeText {
+		return AskKindQuestion
+	}
+	return AskKindPermission
+}
+
+// QuestionAnswerPayload is serialized as JSON into AnswerEnvelope.Decision when
+// answering a general agent question (AskKindQuestion).
+type QuestionAnswerPayload struct {
+	Answers   map[string]string `json:"answers,omitempty"`
+	Cancelled bool              `json:"cancelled,omitempty"`
 }
 
 func answerSigningInput(a AnswerEnvelope) []byte {

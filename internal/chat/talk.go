@@ -368,13 +368,16 @@ func (a *App) poll(turn string) (done, printed bool, err error) {
 				if !a.answeredAsk[meta.Request] && !finishedTurns[meta.Turn] &&
 					(meta.Deadline == 0 || a.Now().Unix() < meta.Deadline) {
 					ask := &pendingAsk{
-						Turn:     meta.Turn,
-						Request:  meta.Request,
-						Tool:     meta.Tool,
-						Question: m.Content,
-						Detail:   meta.Detail,
-						Choices:  meta.Choices,
-						Deadline: meta.Deadline,
+						Turn:          meta.Turn,
+						Request:       meta.Request,
+						AskKind:       meta.AskKind,
+						Tool:          meta.Tool,
+						Question:      m.Content,
+						Detail:        meta.Detail,
+						Choices:       meta.Choices,
+						Questions:     meta.Questions,
+						AllowFreeText: meta.AllowFreeText,
+						Deadline:      meta.Deadline,
 					}
 					a.setPendingAsk(ask)
 					a.notifyBlocked(ask)
@@ -828,13 +831,16 @@ func (a *App) resume(want string) error {
 			if !a.answeredAsk[meta.Request] && !finishedTurns[meta.Turn] &&
 				(meta.Deadline == 0 || a.Now().Unix() < meta.Deadline) {
 				a.setPendingAsk(&pendingAsk{
-					Turn:     meta.Turn,
-					Request:  meta.Request,
-					Tool:     meta.Tool,
-					Question: m.Content,
-					Detail:   meta.Detail,
-					Choices:  meta.Choices,
-					Deadline: meta.Deadline,
+					Turn:          meta.Turn,
+					Request:       meta.Request,
+					AskKind:       meta.AskKind,
+					Tool:          meta.Tool,
+					Question:      m.Content,
+					Detail:        meta.Detail,
+					Choices:       meta.Choices,
+					Questions:     meta.Questions,
+					AllowFreeText: meta.AllowFreeText,
+					Deadline:      meta.Deadline,
 				})
 			}
 		case meta.Role == wire.RoleAnswer && a.offeredAnswer(m, meta, messages):

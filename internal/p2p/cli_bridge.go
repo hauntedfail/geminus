@@ -166,16 +166,6 @@ func splitBridgeCmd(cmdline string) ([]string, error) {
 	return args, nil
 }
 
-type bridgeEvent struct {
-	Type     string `json:"type"`
-	Kind     string `json:"kind"`
-	Text     string `json:"text"`
-	Output   string `json:"output"`
-	Error    string `json:"error"`
-	OK       bool   `json:"ok"`
-	ExitCode int    `json:"exit_code"`
-}
-
 // bridgeWorker manages a persistent JSON-lines stdio worker process (such as
 // `python3 plugin/geminish/cli.py p2p-exec`) for `geminised node --bridge-cmd`.
 type bridgeWorker struct {
@@ -433,6 +423,13 @@ func (w *bridgeWorker) stopLocked() {
 // Execute sends one verified PromptEnvelope JSON line to the bridge worker,
 // streams any delta events through emit, and returns the terminal output.
 func (w *bridgeWorker) Execute(ctx context.Context, prompt p2pwire.PromptEnvelope, emit func(string)) (string, error) {
+	return w.ExecuteInteractive(ctx, prompt, emit, nil)
+}
+
+// ExecuteInteractive sends one verified PromptEnvelope JSON line to the bridge
+// worker, streams deltas through emit, forwards any mid-turn ask events to
+// askOwner and writes the verified AnswerEnvelope back to bridge stdin.
+func (w *bridgeWorker) ExecuteInteractive(ctx context.Context, prompt p2pwire.PromptEnvelope, emit func(string), askOwner AskCallback) (string, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -496,6 +493,40 @@ func (w *bridgeWorker) Execute(ctx context.Context, prompt p2pwire.PromptEnvelop
 				if emit != nil {
 					emit(evt.Text)
 				}
+			}
+		case "ask":
+			askPayload := p2pwire.AskPayload{
+				RequestID:     evt.RequestID,
+				Kind:          evt.Kind,
+				Tool:          evt.Tool,
+				Question:      evt.Question,
+				Detail:        evt.Detail,
+				Choices:       evt.Choices,
+				Questions:     evt.Questions,
+				AllowFreeText: evt.AllowFreeText,
+				Deadline:      evt.Deadline,
+			}
+			var ansEnv p2pwire.AnswerEnvelope
+			if askOwner != nil {
+				var aerr error
+				ansEnv, aerr = askOwner(ctx, askPayload)
+				if aerr != nil {
+					w.stopLocked()
+					return streamed.String(), aerr
+				}
+			}
+			ansMsg, merr := json.Marshal(map[string]any{
+				"type":     "answer",
+				"envelope": ansEnv,
+			})
+			if merr != nil {
+				w.stopLocked()
+				return streamed.String(), fmt.Errorf("marshal answer for bridge: %w", merr)
+			}
+			ansMsg = append(ansMsg, '\n')
+			if _, werr := w.stdin.Write(ansMsg); werr != nil {
+				w.stopLocked()
+				return streamed.String(), fmt.Errorf("write answer to bridge: %w", werr)
 			}
 		case "output":
 			outText := evt.Output

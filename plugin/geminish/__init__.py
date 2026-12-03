@@ -17,7 +17,7 @@ from .config import ConfigError, load, prepare_state_dir
 from .mailbox import Mailbox, MailboxError
 from .store import Store
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 TOOLSET = "geminise"
 log = logging.getLogger("geminish")
 
