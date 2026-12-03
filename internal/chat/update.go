@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -53,39 +52,12 @@ func consumeUpdatedFrom() string {
 // returns the line that says what happened and whether the program on disk
 // is now another one.
 func (a *App) update() (said string, installed bool, err error) {
-	if a.Updates == nil {
-		return "", false, errors.New("this geminus has no update server to ask")
-	}
-	ctx, cancel := context.WithTimeout(a.ctx, updateLimit)
-	defer cancel()
-	m, err := a.Updates.Latest(ctx)
-	if err != nil {
-		return "", false, err
-	}
-	own := version.Version
-	switch {
-	case own == m.Version:
-		return "already the latest (" + own + ")", false, nil
-	case !updates.Newer(own, m.Version):
-		return fmt.Sprintf("no release is newer than this build (%s); the latest is %s", own, m.Version), false, nil
-	}
-	target := updates.Target(runtime.GOOS, runtime.GOARCH)
-	if _, listed := m.Files[target]; !listed {
-		return "", false, fmt.Errorf("release %s has no program for %s", m.Version, target)
-	}
-	if a.Exe == "" {
-		return "", false, errors.New("geminus cannot tell where its own program is")
-	}
-	err = updates.Replace(a.Exe, runtime.GOOS, func(w io.Writer) error { return a.Updates.Fetch(ctx, m, target, w) })
-	if err != nil {
-		return "", false, err
-	}
-	return fmt.Sprintf("geminus %s → %s", own, m.Version), true, nil
+	return a.updateWithPolicy(false)
 }
 
-// updateCommand is `geminus update`.
-func (a *App) updateCommand(errw io.Writer) int {
-	said, _, err := a.update()
+// updateCommandReq handles `geminus update [...]` and `geminus channel [...]`.
+func (a *App) updateCommandReq(ur updateRequest, errw io.Writer) int {
+	said, _, err := a.runUpdateRequest(ur)
 	if err != nil {
 		fmt.Fprintln(errw, "geminus: update:", sanitize(err.Error()))
 		return 1
@@ -107,9 +79,12 @@ func parseBoolToggle(s string) (bool, error) {
 }
 
 // autoUpdateEnabled reports whether automatic updates are active for this run.
-// Honcho signed defaults take precedence; otherwise geminise.json's
-// geminus.auto_update applies; default is off.
+// Local geminus.json takes precedence when set, then Honcho signed defaults,
+// then geminise.json's geminus.auto_update; default is off.
 func (a *App) autoUpdateEnabled() bool {
+	if cfg := a.localConfig(); cfg.AutoUpdate != nil {
+		return *cfg.AutoUpdate
+	}
 	if a.defaults.AutoUpdate != nil {
 		return *a.defaults.AutoUpdate
 	}
@@ -121,6 +96,9 @@ func (a *App) autoUpdateEnabled() bool {
 
 // autoUpdateSource describes where the current auto_update setting came from.
 func (a *App) autoUpdateSource() string {
+	if cfg := a.localConfig(); cfg.AutoUpdate != nil {
+		return "geminus.json"
+	}
 	if a.defaults.AutoUpdate != nil {
 		return "Honcho"
 	}
@@ -130,15 +108,41 @@ func (a *App) autoUpdateSource() string {
 	return "default"
 }
 
-// slashUpdateCmd handles `/update` (manual update) and `/update auto [on|off]`.
+// slashUpdateCmd handles `/update` and subcommands (status, channel, pin, unpin, versions, auto).
 func (a *App) slashUpdateCmd(arg string) error {
 	if arg == "" {
 		return a.slashUpdate()
 	}
 	sub, rest, _ := strings.Cut(arg, " ")
 	sub, rest = strings.ToLower(strings.TrimSpace(sub)), strings.TrimSpace(rest)
-	if sub != "auto" && sub != "auto_update" {
-		return errors.New("usage: /update [auto [on|off]]")
+	switch sub {
+	case "status":
+		a.Out.line(a.updateStatusLine())
+		return nil
+	case "versions", "list":
+		said, _, err := a.formatVersionsCatalog()
+		if err != nil {
+			return fmt.Errorf("update: %w", err)
+		}
+		a.Out.line(said)
+		return nil
+	case "channel":
+		if rest == "" {
+			a.Out.line(fmt.Sprintf("channel: %s (switch with: /update channel latest|beta)", a.activeChannel()))
+			return nil
+		}
+		return a.slashUpdateWith(updateRequest{channel: rest})
+	case "pin":
+		if rest == "" {
+			a.Out.line(fmt.Sprintf("pin: %s (set with: /update pin X.Y.Z[-beta.N])", emptyAsNone(a.pinnedVersion())))
+			return nil
+		}
+		return a.slashUpdateWith(updateRequest{pin: rest})
+	case "unpin":
+		return a.slashUpdateWith(updateRequest{unpin: true})
+	case "auto", "auto_update":
+	default:
+		return errors.New("usage: /update [status|channel latest|beta|pin VERSION|unpin|versions|auto [on|off]]")
 	}
 	if rest == "" {
 		state := "off"
@@ -175,15 +179,34 @@ func (a *App) slashUpdateCmd(arg string) error {
 	return nil
 }
 
+func (a *App) slashUpdateWith(ur updateRequest) error {
+	said, installed, err := a.runUpdateRequest(ur)
+	if err != nil {
+		return fmt.Errorf("update: %w", err)
+	}
+	a.Out.line(a.Out.accent("◆ ") + said)
+	if !installed {
+		return nil
+	}
+	a.newer, a.newerFound = "", nil
+	args, ok := a.reopenArgs()
+	if a.live == nil || a.Restart == nil || !ok {
+		a.Out.line(a.Out.dim("The new program runs the next time geminus starts."))
+		return nil
+	}
+	a.restarting, a.restartWith, a.restartNotice = true, args, a.Out.accent("◆ ")+said
+	return nil
+}
+
 // checkAndAutoUpdateNow checks immediately for a newer release when auto_update
 // is enabled and triggers an automatic update if one is available.
 func (a *App) checkAndAutoUpdateNow() {
-	if !a.autoUpdateEnabled() || a.restarting || a.Updates == nil {
+	if !a.autoUpdateEnabled() || a.restarting || a.Updates == nil || a.pinnedVersion() != "" {
 		return
 	}
 	if a.newerRelease() == "" {
 		ctx, cancel := context.WithTimeout(a.ctx, noticeLimit)
-		m, err := a.Updates.Latest(ctx)
+		m, err := a.Updates.LatestForChannel(ctx, a.activeChannel())
 		cancel()
 		if err == nil && updates.Newer(version.Version, m.Version) {
 			a.newer = m.Version
@@ -196,7 +219,7 @@ func (a *App) checkAndAutoUpdateNow() {
 // enabled and a newer release has been caught. If the user is actively typing a
 // draft in the prompt box, it defers until the draft is sent or cleared.
 func (a *App) maybeAutoUpdate() {
-	if !a.autoUpdateEnabled() || a.restarting {
+	if !a.autoUpdateEnabled() || a.restarting || a.pinnedVersion() != "" {
 		return
 	}
 	v := a.newerRelease()
@@ -304,13 +327,13 @@ func (a *App) relaunch(errw io.Writer) int {
 // this program exists, and continues checking periodically while the session
 // stays open. Each newly discovered version is delivered on newerFound.
 func (a *App) lookForRelease() {
-	if a.Updates == nil {
+	if a.Updates == nil || a.pinnedVersion() != "" {
 		return
 	}
 	found := make(chan string, 1)
 	a.newerFound = found
 	// Read here, not in the goroutine: all belong to the caller.
-	client, own, parent := a.Updates, version.Version, a.ctx
+	client, own, ch, parent := a.Updates, version.Version, a.activeChannel(), a.ctx
 	interval := a.UpdateCheck
 	if interval <= 0 {
 		interval = updateCheckEvery
@@ -331,7 +354,7 @@ func (a *App) lookForRelease() {
 		check := func() {
 			ctx, cancel := context.WithTimeout(parent, noticeLimit)
 			defer cancel()
-			if m, err := client.Latest(ctx); err == nil && updates.Newer(own, m.Version) && m.Version != lastNotified {
+			if m, err := client.LatestForChannel(ctx, ch); err == nil && updates.Newer(own, m.Version) && m.Version != lastNotified {
 				lastNotified = m.Version
 				deliver(m.Version)
 			}
@@ -373,7 +396,7 @@ func (a *App) releaseCommand(v, outDir string, errw io.Writer) int {
 		return fail(errors.New("this geminus has no update server to ask"))
 	}
 	if !updates.IsRelease(v) {
-		return fail(fmt.Errorf("%q is not a release version: use X.Y.Z", v))
+		return fail(fmt.Errorf("%q is not a release version: use X.Y.Z or X.Y.Z-beta.N", v))
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, releaseLimit)
 	defer cancel()

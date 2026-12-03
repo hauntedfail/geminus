@@ -27,11 +27,15 @@
 set -euo pipefail
 
 version="${1:-}"
-if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-	echo "usage: bash scripts/release.sh X.Y.Z" >&2
+if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]*)?$ ]]; then
+	echo "usage: bash scripts/release.sh X.Y.Z[-beta.N]" >&2
 	exit 2
 fi
 tag="v${version}"
+is_prerelease=0
+if [[ "$version" == *-beta.* ]]; then
+	is_prerelease=1
+fi
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
@@ -161,9 +165,15 @@ if [ "${#bins[@]}" -eq 0 ] || [ ! -f "$assets_dir/SHA256SUMS" ]; then
 	exit 1
 fi
 
+prerelease_args=()
+if [ "$is_prerelease" = "1" ]; then
+	prerelease_args=(--prerelease)
+fi
+
 gh release create "$tag" \
 	--verify-tag \
 	--title "geminus ${tag}" \
+	"${prerelease_args[@]}" \
 	"${notes_args[@]}" \
 	"${bins[@]}" \
 	"$assets_dir/SHA256SUMS"

@@ -14,7 +14,7 @@ import (
 
 func main() {
 	if len(os.Args) != 3 || !updates.IsRelease(os.Args[1]) {
-		fmt.Fprintln(os.Stderr, "usage: release-build X.Y.Z OUTPUT-DIRECTORY")
+		fmt.Fprintln(os.Stderr, "usage: release-build X.Y.Z[-beta.N] OUTPUT-DIRECTORY")
 		os.Exit(2)
 	}
 	repo, err := filepath.Abs(".")

@@ -166,6 +166,13 @@ func NewSession(keys *SessionKeys, isInitiator bool) *Session {
 	return s
 }
 
+// RatchetStats returns non-secret epoch and sequence counters for live session inspection.
+func (s *Session) RatchetStats() (sendEpoch, recvEpoch, kemEpoch uint16, sendSeq uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sendEpoch, s.recvEpoch, s.kemEpoch, s.sendSeq
+}
+
 // ForcePCSRatchet schedules a DH + ML-KEM-768 ratchet half-step on the next
 // Seal (or defers it until any currently unconfirmed outgoing transition is
 // confirmed by the peer). A single outgoing half-step heals only the sending

@@ -49,7 +49,7 @@ type Source struct {
 // leaves them in dir, one file per target, named after it.
 func (s Source) Build(ctx context.Context, version, dir string) error {
 	if !updates.IsRelease(version) {
-		return fmt.Errorf("%q is not a release version: use X.Y.Z", version)
+		return fmt.Errorf("%q is not a release version: use X.Y.Z or X.Y.Z-beta.N", version)
 	}
 	if err := s.valid(); err != nil {
 		return err

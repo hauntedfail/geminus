@@ -144,14 +144,67 @@ func buildReason(text string) string {
 	return printable(text, maxBuildReason+1)
 }
 
-// Latest returns the manifest of the newest release, verified.
+// Catalog is the server's index of active channel tips and published versions.
+type Catalog struct {
+	Channels map[string]string `json:"channels"`
+	Versions []string          `json:"versions"`
+}
+
+// Latest returns the manifest of the newest stable release, verified.
 func (c *Client) Latest(ctx context.Context) (Manifest, error) {
-	m, err := c.manifest(ctx, "/latest")
+	return c.LatestForChannel(ctx, ChannelLatest)
+}
+
+// LatestForChannel returns the verified manifest for the newest release on
+// channel ("latest" or "beta").
+func (c *Client) LatestForChannel(ctx context.Context, channel string) (Manifest, error) {
+	ch := ChannelLatest
+	if channel != "" {
+		norm, ok := ParseChannel(channel)
+		if !ok {
+			return Manifest{}, fmt.Errorf("unknown release channel %q (use latest or beta)", channel)
+		}
+		ch = norm
+	}
+	path := "/latest"
+	if ch != ChannelLatest {
+		path = "/channel/" + ch + "/latest"
+	}
+	m, err := c.manifest(ctx, path)
 	var status *StatusError
 	if errors.As(err, &status) && status.Status == http.StatusNotFound {
 		return Manifest{}, ErrNoRelease
 	}
 	return m, err
+}
+
+// Manifest returns the verified manifest for an exact published release version.
+func (c *Client) Manifest(ctx context.Context, version string) (Manifest, error) {
+	if !IsRelease(version) {
+		return Manifest{}, fmt.Errorf("%q is not a release version: use X.Y.Z or X.Y.Z-beta.N", version)
+	}
+	m, err := c.manifest(ctx, "/"+version)
+	if err != nil {
+		return Manifest{}, err
+	}
+	if m.Version != version {
+		return Manifest{}, fmt.Errorf("the update server sent release %s for %s", m.Version, version)
+	}
+	return m, nil
+}
+
+// Versions fetches the server's release catalog (channels and published versions).
+func (c *Client) Versions(ctx context.Context) (Catalog, error) {
+	resp, err := c.do(ctx, http.MethodGet, "/versions")
+	if err != nil {
+		return Catalog{}, err
+	}
+	defer resp.Body.Close()
+	var cat Catalog
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxAnswer)).Decode(&cat); err != nil {
+		return Catalog{}, fmt.Errorf("the update server's answer is not a version catalog: %w", err)
+	}
+	return cat, nil
 }
 
 // manifest reads the manifest at path and verifies it.
@@ -201,7 +254,7 @@ func (c *Client) Fetch(ctx context.Context, m Manifest, target string, w io.Writ
 // that is published already is returned as it is.
 func (c *Client) Release(ctx context.Context, version string) (Manifest, error) {
 	if !IsRelease(version) {
-		return Manifest{}, fmt.Errorf("%q is not a release version: use X.Y.Z", version)
+		return Manifest{}, fmt.Errorf("%q is not a release version: use X.Y.Z or X.Y.Z-beta.N", version)
 	}
 	b, err := c.build(ctx, http.MethodPost, "/"+version)
 	if err != nil {

@@ -21,7 +21,7 @@ import (
 // RunCLI executes the P2P Privacy CLI subcommands shared by `geminus p2p` and `geminised`.
 func RunCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: p2p <keygen|owner-keygen|relay|node|dial> [flags]")
+		fmt.Fprintln(stderr, "usage: p2p <keygen|owner-keygen|relay|node|dial|verify> [flags]")
 		return 2
 	}
 	var err error
@@ -36,6 +36,8 @@ func RunCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = runCLINode(ctx, args[1:], stdout)
 	case "dial":
 		err = runCLIDial(ctx, args[1:], stdout)
+	case "verify":
+		err = RunSelfVerify(ctx, stdout)
 	default:
 		err = fmt.Errorf("unknown subcommand %q", args[0])
 	}
