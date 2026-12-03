@@ -373,17 +373,32 @@ func AcceptResponderHandshake(
 	return keys, remote, msg2, nil
 }
 
+// Close marks the handshake completed and zeroizes any remaining ephemeral
+// shared secrets. Safe to call multiple times.
+func (h *InitiatorHandshake) Close() {
+	if h == nil {
+		return
+	}
+	h.completed = true
+	Zeroize(h.dhES)
+	Zeroize(h.ssS)
+}
+
 // Complete authenticates msg2, verifies the responder's Ed25519 transcript
-// signature, and derives the matching pairwise SessionKeys.
+// signature, and derives the matching pairwise SessionKeys. It always zeroizes
+// the handshake state before returning.
 func (h *InitiatorHandshake) Complete(msg2 []byte) (*SessionKeys, error) {
+	defer h.Close()
+	return h.TryComplete(msg2)
+}
+
+// TryComplete authenticates msg2 and derives pairwise SessionKeys without
+// zeroizing handshake state on mismatch, allowing bounded skipping of stale
+// pre-queued relay frames. Callers MUST always defer h.Close().
+func (h *InitiatorHandshake) TryComplete(msg2 []byte) (*SessionKeys, error) {
 	if h == nil || h.completed {
 		return nil, ErrHandshakeInvalid
 	}
-	defer func() {
-		h.completed = true
-		Zeroize(h.dhES)
-		Zeroize(h.ssS)
-	}()
 
 	hdr2Len := 4 + x25519KeySize + mlkem768CTSize
 	if !IsValidBucket(len(msg2)) || len(msg2) < hdr2Len+hsMsg2PlainLen+AEADTagBytes {
@@ -468,6 +483,7 @@ func (h *InitiatorHandshake) Complete(msg2 []byte) (*SessionKeys, error) {
 	keys.RemoteEphemKEM = respEphemKEM
 	keys.LocalEphemDH = h.ephemDH
 	keys.LocalEphemKEM = h.ephemKEM
+	h.Close()
 	return keys, nil
 }
 

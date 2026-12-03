@@ -386,6 +386,9 @@ func runP2PLoop(
 		var ok bool
 		select {
 		case <-ctx.Done():
+			if interactive {
+				fmt.Fprintln(out)
+			}
 			return 0
 		case <-otaTick:
 			if ota != nil {
