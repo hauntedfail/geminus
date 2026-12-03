@@ -25,6 +25,8 @@ const (
 	defaultMaxRelaySlots        = 4096
 	defaultMaxRelayPendingBytes = 16 << 20 // 16 MiB relay-wide cap
 	defaultIdleSlotTTL          = 2 * time.Minute
+	relayKeepaliveInterval      = 25 * time.Second
+	relayKeepaliveWriteTimeout  = 10 * time.Second
 )
 
 var (
@@ -385,6 +387,47 @@ type RelayFrameConn struct {
 	recvSlot [RelaySlotSize]byte
 	kind     string
 	closed   atomic.Bool
+	stopPing chan struct{}
+}
+
+func newRelayFrameConn(ws *wsConn, sendSlot, recvSlot [RelaySlotSize]byte, kind string) *RelayFrameConn {
+	rc := &RelayFrameConn{
+		ws:       ws,
+		sendSlot: sendSlot,
+		recvSlot: recvSlot,
+		kind:     kind,
+		stopPing: make(chan struct{}),
+	}
+	go rc.keepaliveLoop()
+	return rc
+}
+
+// keepaliveLoop emits periodic RFC 6455 WebSocket Ping frames so intermediate
+// TLS proxies/tunnels do not close idle relay sockets and half-open drops are
+// detected promptly.
+func (r *RelayFrameConn) keepaliveLoop() {
+	if relayKeepaliveInterval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(relayKeepaliveInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.stopPing:
+			return
+		case <-ticker.C:
+			if r.closed.Load() {
+				return
+			}
+			pingCtx, cancel := context.WithTimeout(context.Background(), relayKeepaliveWriteTimeout)
+			err := r.ws.writeFrameContext(pingCtx, wsOpPing, nil)
+			cancel()
+			if err != nil {
+				_ = r.Close()
+				return
+			}
+		}
+	}
 }
 
 // DialRelay1Hop connects to one zero-ID blind WSS relay using separate opaque
@@ -406,12 +449,7 @@ func DialRelay1HopContext(ctx context.Context, relayURL string, tlsCfg *tls.Conf
 		_ = ws.Close()
 		return nil, err
 	}
-	return &RelayFrameConn{
-		ws:       ws,
-		sendSlot: sendSlot,
-		recvSlot: recvSlot,
-		kind:     "ws-relay-1hop",
-	}, nil
+	return newRelayFrameConn(ws, sendSlot, recvSlot, "ws-relay-1hop"), nil
 }
 
 // DialRelay2Hop connects to hop1URL (Operator A) and asks hop1 to blindly
@@ -448,12 +486,7 @@ func DialRelay2HopContext(ctx context.Context, hop1URL, hop2URL string, tlsCfg *
 		_ = ws.Close()
 		return nil, err
 	}
-	return &RelayFrameConn{
-		ws:       ws,
-		sendSlot: sendSlot,
-		recvSlot: recvSlot,
-		kind:     "ws-relay-2hop",
-	}, nil
+	return newRelayFrameConn(ws, sendSlot, recvSlot, "ws-relay-2hop"), nil
 }
 
 func (r *RelayFrameConn) Kind() string {
@@ -522,6 +555,9 @@ func (r *RelayFrameConn) RecvFrame(ctx context.Context) ([]byte, error) {
 func (r *RelayFrameConn) Close() error {
 	if r.closed.Swap(true) {
 		return nil
+	}
+	if r.stopPing != nil {
+		close(r.stopPing)
 	}
 	return r.ws.Close()
 }

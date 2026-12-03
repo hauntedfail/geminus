@@ -47,24 +47,40 @@ func DialSession(
 	if err != nil {
 		return nil, err
 	}
+	defer hs.Close()
 	if err := bearer.SendFrame(ctx, msg1); err != nil {
 		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
 		return nil, fmt.Errorf("%w: send msg1: %v", p2pwire.ErrFailClosed, err)
 	}
-	var msg2 []byte
+	const maxRelayStaleFrames = 16
+	_, isRelay := bearer.(*RelayFrameConn)
+	var keys *p2pcrypto.SessionKeys
 	var udpSrc *net.UDPAddr
-	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
-		msg2, udpSrc, err = udp.recvFrameWithAddr(ctx)
-	} else {
-		msg2, err = bearer.RecvFrame(ctx)
-	}
-	if err != nil {
-		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
-		return nil, fmt.Errorf("%w: recv msg2: %v", p2pwire.ErrFailClosed, err)
-	}
-	keys, err := hs.Complete(msg2)
-	if err != nil {
-		return nil, err
+	for attempt := 0; ; attempt++ {
+		var msg2 []byte
+		if udp, ok := bearer.(*UDPPeerEndpoint); ok {
+			msg2, udpSrc, err = udp.recvFrameWithAddr(ctx)
+		} else {
+			msg2, err = bearer.RecvFrame(ctx)
+		}
+		if err != nil {
+			_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
+			return nil, fmt.Errorf("%w: recv msg2: %v", p2pwire.ErrFailClosed, err)
+		}
+		if !isRelay {
+			keys, err = hs.Complete(msg2)
+			if err != nil {
+				return nil, err
+			}
+			break
+		}
+		keys, err = hs.TryComplete(msg2)
+		if err == nil {
+			break
+		}
+		if attempt >= maxRelayStaleFrames || (!errors.Is(err, p2pcrypto.ErrHandshakeInvalid) && !errors.Is(err, p2pcrypto.ErrHandshakeAuthFail)) {
+			return nil, err
+		}
 	}
 	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
 		udp.commitRemoteAddr(udpSrc)
@@ -110,21 +126,40 @@ func AcceptSession(
 		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
 		return nil, fmt.Errorf("%w: recv msg1: %v", p2pwire.ErrFailClosed, err)
 	}
+	return acceptSessionFromMsg1(ctx, bearer, local, allowedPeers, tier, store, msg1, udpSrc)
+}
+
+func acceptSessionFromMsg1(
+	ctx context.Context,
+	bearer FrameConn,
+	local *p2pcrypto.PeerIdentity,
+	allowedPeers []p2pcrypto.PeerPublic,
+	tier p2pwire.TransportMode,
+	store *p2pwire.LocalStore,
+	msg1 []byte,
+	udpSrc *net.UDPAddr,
+) (*Endpoint, error) {
+	if !tier.IsPrivacyP2P() {
+		return nil, p2pwire.ErrFailClosed
+	}
+	pol := p2pwire.NewPolicy(tier)
 	keys, remote, msg2, err := p2pcrypto.AcceptResponderHandshake(local, allowedPeers, msg1)
 	if err != nil {
 		return nil, err
 	}
 	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
+		udp.ResetHandshakeTags()
 		udp.commitRemoteAddr(udpSrc)
+		if err := udp.prepareSessionRecvTags(keys.DemuxRoot, false); err != nil {
+			return nil, err
+		}
 	}
 	if err := bearer.SendFrame(ctx, msg2); err != nil {
 		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
 		return nil, fmt.Errorf("%w: send msg2: %v", p2pwire.ErrFailClosed, err)
 	}
 	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
-		if err := udp.ActivateSessionTags(keys.DemuxRoot, false); err != nil {
-			return nil, err
-		}
+		udp.activateSessionSendTags(keys.DemuxRoot, false)
 	}
 	return &Endpoint{
 		Bearer:    bearer,
@@ -204,6 +239,17 @@ func (e *Endpoint) ServeOneTurn(
 	if err != nil {
 		return err
 	}
+	return e.serveDecodedTurn(ctx, dec, ownerPubs, coalesceWindow, emitCover, handler)
+}
+
+func (e *Endpoint) serveDecodedTurn(
+	ctx context.Context,
+	dec *p2pcrypto.DecodedFrame,
+	ownerPubs []ed25519.PublicKey,
+	coalesceWindow time.Duration,
+	emitCover bool,
+	handler TurnHandler,
+) error {
 	if dec.StreamClass != p2pwire.StreamInteractive {
 		return errors.New("p2p: unexpected stream class for turn")
 	}

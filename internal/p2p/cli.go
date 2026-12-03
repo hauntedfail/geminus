@@ -189,6 +189,9 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 		defer func() { _ = udpEP.Close() }()
 		fmt.Fprintf(stdout, "READY UDP %s\n", udpEP.LocalAddr().String())
+		if *serveLoop {
+			return serveSharedBearerSessions(ctx, udpEP, localID, allowedPeers, tier, store, ownerPubs, *emitCover, newMsg1ReplayGuard(msg1ReplayCapacity), handler)
+		}
 		bearer = udpEP
 	} else {
 		slotIn, err := ParseSlotHex(*slotInHex)
@@ -198,6 +201,9 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 		slotOut, err := ParseSlotHex(*slotOutHex)
 		if err != nil {
 			return err
+		}
+		if *serveLoop {
+			return runCLIRelayServeNode(ctx, *relayURL, slotOut, slotIn, localID, allowedPeers, tier, store, ownerPubs, *emitCover, handler, stdout)
 		}
 		rc, err := DialRelay1HopContext(ctx, *relayURL, nil, slotOut, slotIn)
 		if err != nil {
