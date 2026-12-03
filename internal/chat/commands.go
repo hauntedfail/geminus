@@ -70,6 +70,10 @@ func (a *App) handle(line string) error {
 			}
 			arg = picked
 		}
+		if a.hasP2PRoute(arg) {
+			a.switchToPeer = arg
+			return nil
+		}
 		if err := a.start(arg, ""); err != nil {
 			return err
 		}

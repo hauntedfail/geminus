@@ -252,6 +252,15 @@ func (c LocalConfig) ResolveP2PPeerIn(name, home string) (LocalP2PPeer, bool) {
 	return peer, true
 }
 
+// ExplicitDefaultP2PPeer returns the explicitly configured default P2P peer
+// name from LocalConfig, without implicitly selecting a sole configured peer.
+func (c LocalConfig) ExplicitDefaultP2PPeer() string {
+	if c.P2P == nil {
+		return ""
+	}
+	return strings.TrimSpace(c.P2P.DefaultPeer)
+}
+
 // DefaultP2PPeerName returns the default P2P peer name if configured, or if
 // exactly one peer route exists under LocalConfig or <home>/p2p/routes/.
 func (c LocalConfig) DefaultP2PPeerName(home string) string {

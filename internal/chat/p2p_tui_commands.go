@@ -87,15 +87,24 @@ func handleP2PLiveCommand(
 			}
 			return arg, true
 		}
-		if len(cfg.knownPeers) == 0 {
-			pr.line(pr.dim("current peer: " + cfg.peerName + " (no other P2P peers configured)"))
+		var items []menuItem
+		subtitle := "Select peer to connect"
+		if cfg.listPeers != nil {
+			peers := cfg.listPeers(ctx)
+			items = peerMenuItems(peers, cfg.peerName, time.Now())
+			subtitle = "P2P and legacy Honcho peers"
+		} else {
+			items = make([]menuItem, 0, len(cfg.knownPeers))
+			for _, p := range cfg.knownPeers {
+				items = append(items, menuItem{value: p, label: p, desc: "P2P peer", current: p == cfg.peerName})
+			}
+			subtitle = "Select peer to connect over P2P"
+		}
+		if len(items) == 0 {
+			pr.line(pr.dim("current peer: " + cfg.peerName + " (no other peers configured)"))
 			return "", true
 		}
-		items := make([]menuItem, 0, len(cfg.knownPeers))
-		for _, p := range cfg.knownPeers {
-			items = append(items, menuItem{value: p, label: p, desc: "P2P peer", current: p == cfg.peerName})
-		}
-		if picked, ok := lv.selectOption(ctx, menuConfig{title: "P2P Peers", subtitle: "Select peer to connect over P2P", items: items}); ok && picked != "" && picked != cfg.peerName {
+		if picked, ok := lv.selectOption(ctx, menuConfig{title: "Select peer", subtitle: subtitle, searchPlaceholder: "Type to filter peers…", items: items}); ok && picked != "" && picked != cfg.peerName {
 			return picked, true
 		}
 		return "", true
@@ -105,6 +114,9 @@ func handleP2PLiveCommand(
 				{value: "hermes", label: "hermes", desc: "Hermes Agent", current: cfg.runtime == "hermes"},
 				{value: "claude", label: "claude", desc: "Claude Code", current: cfg.runtime == "claude"},
 				{value: "codex", label: "codex", desc: "Codex", current: cfg.runtime == "codex"},
+				{value: "grok", label: "grok", desc: "Grok", current: cfg.runtime == "grok"},
+				{value: "pi", label: "pi", desc: "pi", current: cfg.runtime == "pi"},
+				{value: "opencode", label: "opencode", desc: "OpenCode", current: cfg.runtime == "opencode"},
 				{label: "Custom…", desc: "Enter runtime ID", custom: true},
 			}
 			if picked, ok := lv.selectOption(ctx, menuConfig{

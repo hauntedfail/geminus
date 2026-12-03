@@ -32,7 +32,7 @@ const usage = `geminus talks to agents on your other computers — Post-Quantum 
 Legacy Honcho transport is deprecated (backward-compatible until EOL in v1.0.0).
 
 Usage:
-  geminus                     talk to the default peer (P2P by default)
+  geminus                     pick a peer (or talk to your default peer; P2P when configured)
   geminus NAME [HARNESS]      talk to NAME (P2P if configured; legacy Honcho fallback with warning)
   geminus verify              run out-of-the-box P2P cryptographic & wire-privacy verification
   geminus channel [CMD]       show/switch OTA channel (latest|beta), pin/unpin version, or list versions
@@ -202,6 +202,9 @@ type App struct {
 	localCfg       profile.LocalConfig
 	localCfgLoaded bool
 	legacyNotice   string
+	allowP2PSwitch bool
+	switchToPeer   string
+	sharedLines    <-chan string
 	// newer is the version of a release newer than this program, once
 	// newerFound has delivered it. restarting is set by /update when the
 	// new program is to take over, with restartWith as its arguments and
@@ -239,37 +242,57 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errw io.Writer) 
 	if req.verify {
 		return runVerifyCommand(ctx, out, errw)
 	}
-	if code, handled := maybeRunDefaultP2P(ctx, req, in, out, errw); handled {
+	if req.badUsage || req.version || req.help || req.keygen || req.update || req.channel || req.release != "" {
+		code, _ := runHonchoSession(ctx, req, false, in, nil, out, errw)
 		return code
 	}
+	if req.list && !req.legacyHoncho {
+		return runUnifiedPersonaList(ctx, out, errw)
+	}
+	return runUnifiedSession(ctx, req, in, out, errw)
+}
 
+func runHonchoSession(
+	ctx context.Context,
+	req request,
+	allowP2PSwitch bool,
+	in io.Reader,
+	sharedLines <-chan string,
+	out, errw io.Writer,
+) (int, string) {
 	interrupt := make(chan os.Signal, 1)
 	// SIGTERM too: the terminal has to be put back before leaving.
 	signal.Notify(interrupt, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(interrupt)
 
-	app := &App{Out: newPrinter(out, isTerminal(out) && os.Getenv("NO_COLOR") == ""), ctx: ctx, interrupt: interrupt}
+	app := &App{
+		Out:            newPrinter(out, isTerminal(out) && os.Getenv("NO_COLOR") == ""),
+		ctx:            ctx,
+		interrupt:      interrupt,
+		allowP2PSwitch: allowP2PSwitch,
+		sharedLines:    sharedLines,
+	}
 	if req.update || req.channel {
 		if req.updateReq.status {
-			return app.main(req, in, errw)
+			return app.main(req, in, errw), ""
 		}
 		client, err := newStandaloneUpdateClient(os.Getenv)
 		if err != nil {
 			fmt.Fprintln(errw, "geminus:", sanitize(err.Error()))
-			return 1
+			return 1, ""
 		}
 		app.Updates = client
 		if exe, err := updates.Executable(); err == nil {
 			app.Exe = exe
 			updates.Sweep(exe)
 		}
-		return app.main(req, in, errw)
+		return app.main(req, in, errw), ""
 	}
 	if !req.badUsage && !req.version && !req.help && !req.keygen {
 		prof, err := profile.Load()
 		if err != nil {
 			fmt.Fprintln(errw, "geminus:", sanitize(err.Error()))
-			return 1
+			return 1, ""
 		}
 		client, err := honcho.New(prof.BaseURL, prof.Workspace, prof.APIKey)
 		if err == nil && prof.E2EEURL != "" {
@@ -277,7 +300,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errw io.Writer) 
 		}
 		if err != nil {
 			fmt.Fprintln(errw, "geminus:", sanitize(err.Error()))
-			return 1
+			return 1, ""
 		}
 		app.Profile, app.Honcho = prof, client
 		if !req.noOTA {
@@ -304,7 +327,8 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errw io.Writer) 
 			}
 		}
 	}
-	return app.main(req, in, errw)
+	code := app.main(req, in, errw)
+	return code, app.switchToPeer
 }
 
 // Main runs a command line against the input in, for tests.
@@ -371,7 +395,11 @@ func (a *App) main(req request, in io.Reader, errw io.Writer) int {
 			stop = stopLive
 			defer stop()
 		} else {
-			a.lines = readLines(in)
+			if a.sharedLines != nil {
+				a.lines = a.sharedLines
+			} else {
+				a.lines = readLines(in)
+			}
 			a.echo = !isTerminal(in)
 		}
 	}
@@ -528,6 +556,9 @@ func (a *App) loop() {
 				if line != "" {
 					if err := a.handle(line); err != nil {
 						a.Out.line(a.Out.fail("✗ " + err.Error()))
+					}
+					if a.switchToPeer != "" {
+						return
 					}
 				}
 				break wait
