@@ -226,7 +226,10 @@ func (s Source) run(ctx context.Context, dir string, env []string, name string, 
 // removing the temporary build workspace.
 func removeWorkTree(work string) error {
 	_ = filepath.WalkDir(work, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
+		if err != nil || d == nil {
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
 		if d.IsDir() {

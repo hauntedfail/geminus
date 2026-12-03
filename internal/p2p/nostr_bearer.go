@@ -9,14 +9,11 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net/url"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/hauntedfail/geminus/internal/p2pwire"
 )
 
 const (
@@ -32,12 +29,6 @@ const (
 	nostrInQueueCap       = 256
 )
 
-func init() {
-	if err := RegisterTransport(nostrDriver{}); err != nil {
-		panic(err)
-	}
-}
-
 // nostrSlotTag derives an opaque 64-hex NIP-01 #p routing tag from a 32-byte
 // unidirectional slot without exposing any static peer identity.
 func nostrSlotTag(slot [RelaySlotSize]byte) string {
@@ -45,43 +36,6 @@ func nostrSlotTag(slot [RelaySlotSize]byte) string {
 	h.Write([]byte("geminus-nostr-slot-v1:"))
 	h.Write(slot[:])
 	return hex.EncodeToString(h.Sum(nil))
-}
-
-type nostrRelayLink struct {
-	url string
-	mu  sync.Mutex
-	ws  *wsConn
-}
-
-func (l *nostrRelayLink) setWS(ws *wsConn) {
-	l.mu.Lock()
-	old := l.ws
-	l.ws = ws
-	l.mu.Unlock()
-	if old != nil && old != ws {
-		_ = old.Close()
-	}
-}
-
-func (l *nostrRelayLink) writeText(ctx context.Context, payload []byte) error {
-	l.mu.Lock()
-	ws := l.ws
-	l.mu.Unlock()
-	if ws == nil {
-		return ErrBearerFailed
-	}
-	if err := ws.WriteTextContext(ctx, payload); err != nil {
-		l.setWS(nil)
-		return err
-	}
-	return nil
-}
-
-type nostrReassembly struct {
-	total  uint16
-	chunks map[uint16][]byte
-	bytes  int
-	seenAt time.Time
 }
 
 // NostrFrameConn implements FrameConn over a fan-out pool of public or private
@@ -96,6 +50,8 @@ type NostrFrameConn struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+	pubMu  sync.RWMutex
+	pubWG  sync.WaitGroup
 	closed atomic.Bool
 
 	inFrames chan []byte
@@ -107,13 +63,17 @@ type NostrFrameConn struct {
 }
 
 // DialNostrRelays opens connections to the given Nostr relay WSS URLs and
-// succeeds once at least one relay completes subscription setup within ctx.
+// succeeds once at least one relay completes subscription setup (matching EOSE)
+// within ctx, then waits a brief grace window for sibling relays to finish.
 func DialNostrRelays(
 	ctx context.Context,
 	relays []string,
 	tlsCfg *tls.Config,
 	sendSlot, recvSlot [RelaySlotSize]byte,
 ) (*NostrFrameConn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cleaned, err := normalizeNostrRelays(relays)
 	if err != nil {
 		return nil, err
@@ -132,7 +92,7 @@ func DialNostrRelays(
 		reassembly: make(map[uint32]*nostrReassembly),
 	}
 	for i, u := range cleaned {
-		c.links[i] = &nostrRelayLink{url: u}
+		c.links[i] = newNostrRelayLink(u)
 	}
 
 	readyCh := make(chan error, len(c.links))
@@ -165,11 +125,123 @@ func DialNostrRelays(
 		}
 		return nil, fmt.Errorf("p2p: nostr: no relay connected: %w", firstErr)
 	}
+
+	// Short readiness grace (3f): give sibling relays a brief window to finish
+	// EOSE so initial frames fan out across multiple relays.
+	if pending > 0 && nostrReadyGrace > 0 {
+		timer := time.NewTimer(nostrReadyGrace)
+		defer timer.Stop()
+		for pending > 0 {
+			select {
+			case <-readyCh:
+				pending--
+			case <-timer.C:
+				return c, nil
+			case <-ctx.Done():
+				_ = c.Close()
+				return nil, ctx.Err()
+			}
+		}
+	}
 	return c, nil
 }
 
 func (c *NostrFrameConn) Kind() string               { return "nostr-ephemeral" }
 func (c *NostrFrameConn) ToleratesStaleFrames() bool { return true }
+func (c *NostrFrameConn) IsClosed() bool             { return c.closed.Load() }
+
+func (c *NostrFrameConn) dialAndSubscribeRelay(relayURL, subID string) (*wsConn, error) {
+	setupTimeout := nostrSetupTimeout
+	if setupTimeout <= 0 {
+		setupTimeout = wsSetupTimeout
+	}
+	setupCtx, setupCancel := context.WithTimeout(c.ctx, setupTimeout)
+	defer setupCancel()
+
+	ws, err := dialWSContext(setupCtx, relayURL, c.tlsCfg, nil)
+	if err != nil {
+		return nil, fmt.Errorf("p2p: nostr: dial %s: %w", relayURL, err)
+	}
+
+	reqMsg, err := json.Marshal([]any{
+		"REQ",
+		subID,
+		map[string]any{
+			"kinds": []int{NostrEphemeralKind},
+			"#p":    []string{c.recvTag},
+		},
+	})
+	if err != nil {
+		_ = ws.Close()
+		return nil, fmt.Errorf("p2p: nostr: marshal REQ: %w", err)
+	}
+	if err := ws.WriteTextContext(setupCtx, reqMsg); err != nil {
+		_ = ws.Close()
+		return nil, fmt.Errorf("p2p: nostr: write REQ %s: %w", relayURL, err)
+	}
+
+	stopSetup := context.AfterFunc(setupCtx, func() { _ = ws.Close() })
+	var setupErr error
+	for {
+		raw, rerr := ws.ReadText()
+		if rerr != nil {
+			if cerr := setupCtx.Err(); cerr != nil {
+				setupErr = fmt.Errorf("p2p: nostr: wait EOSE %s: %w", relayURL, cerr)
+			} else {
+				setupErr = fmt.Errorf("p2p: nostr: read before EOSE %s: %w", relayURL, rerr)
+			}
+			break
+		}
+		done, closedReason, isClosed := c.handleSetupMessage(subID, raw)
+		if isClosed {
+			if closedReason != "" {
+				setupErr = fmt.Errorf("p2p: nostr: relay %s closed subscription %q (%s): %w", relayURL, subID, closedReason, ErrBearerFailed)
+			} else {
+				setupErr = fmt.Errorf("p2p: nostr: relay %s closed subscription %q: %w", relayURL, subID, ErrBearerFailed)
+			}
+			break
+		}
+		if done {
+			break
+		}
+	}
+	stopped := stopSetup()
+	if setupErr != nil {
+		_ = ws.Close()
+		return nil, setupErr
+	}
+	if !stopped || setupCtx.Err() != nil {
+		_ = ws.Close()
+		cerr := setupCtx.Err()
+		if cerr == nil {
+			cerr = context.DeadlineExceeded
+		}
+		return nil, fmt.Errorf("p2p: nostr: EOSE setup deadline %s: %w", relayURL, cerr)
+	}
+	return ws, nil
+}
+
+func (c *NostrFrameConn) handleSetupMessage(subID string, raw []byte) (eose bool, closedReason string, closed bool) {
+	typ, msg, ok := parseNostrWireMessage(raw)
+	if !ok {
+		return false, "", false
+	}
+	switch typ {
+	case "EOSE":
+		gotSubID, ok := parseNostrSubID(msg)
+		if ok && gotSubID == subID {
+			return true, "", false
+		}
+	case "CLOSED":
+		gotSubID, reason, ok := parseNostrClosed(msg)
+		if ok && gotSubID == subID {
+			return false, reason, true
+		}
+	case "EVENT":
+		c.handleEventWireMessage(subID, msg)
+	}
+	return false, "", false
+}
 
 func (c *NostrFrameConn) relayWorker(link *nostrRelayLink, subID string, initialReady chan<- error) {
 	defer c.wg.Done()
@@ -182,43 +254,33 @@ func (c *NostrFrameConn) relayWorker(link *nostrRelayLink, subID string, initial
 	}
 
 	backoff := relayReconnectMinDelay
+	advanceBackoff := func() {
+		if backoff < relayReconnectMaxDelay {
+			backoff *= 2
+			if backoff > relayReconnectMaxDelay {
+				backoff = relayReconnectMaxDelay
+			}
+		}
+	}
+
 	for {
 		if c.ctx.Err() != nil {
 			report(c.ctx.Err())
 			return
 		}
-		dialCtx, dialCancel := context.WithTimeout(c.ctx, wsSetupTimeout)
-		ws, err := dialWSContext(dialCtx, link.url, c.tlsCfg, nil)
-		dialCancel()
+		ws, err := c.dialAndSubscribeRelay(link.url, subID)
 		if err != nil {
 			report(err)
 			if !sleepContext(c.ctx, backoff) {
 				return
 			}
-			if backoff < relayReconnectMaxDelay {
-				backoff *= 2
-				if backoff > relayReconnectMaxDelay {
-					backoff = relayReconnectMaxDelay
-				}
-			}
+			advanceBackoff()
 			continue
 		}
-
-		reqMsg, _ := json.Marshal([]any{
-			"REQ",
-			subID,
-			map[string]any{
-				"kinds": []int{NostrEphemeralKind},
-				"#p":    []string{c.recvTag},
-			},
-		})
-		if err := ws.WriteTextContext(c.ctx, reqMsg); err != nil {
+		if c.ctx.Err() != nil {
 			_ = ws.Close()
-			report(err)
-			if !sleepContext(c.ctx, backoff) {
-				return
-			}
-			continue
+			report(c.ctx.Err())
+			return
 		}
 
 		backoff = relayReconnectMinDelay
@@ -231,10 +293,14 @@ func (c *NostrFrameConn) relayWorker(link *nostrRelayLink, subID string, initial
 			if rerr != nil {
 				break
 			}
-			c.handleRelayMessage(raw)
+			if c.handleRelayMessage(link, ws, subID, raw) {
+				break
+			}
 		}
 		stopRead()
-		link.setWS(nil)
+		if !link.clearWSIf(ws) {
+			_ = ws.Close()
+		}
 		if c.ctx.Err() != nil {
 			return
 		}
@@ -244,123 +310,43 @@ func (c *NostrFrameConn) relayWorker(link *nostrRelayLink, subID string, initial
 	}
 }
 
-func (c *NostrFrameConn) handleRelayMessage(raw []byte) {
-	var msg []json.RawMessage
-	if err := json.Unmarshal(raw, &msg); err != nil || len(msg) < 3 {
+// handleRelayMessage processes a single relay message and returns true when a
+// matching NIP-01 CLOSED requires tearing down and reconnecting the socket.
+func (c *NostrFrameConn) handleRelayMessage(link *nostrRelayLink, ws *wsConn, subID string, raw []byte) bool {
+	typ, msg, ok := parseNostrWireMessage(raw)
+	if !ok {
+		return false
+	}
+	switch typ {
+	case "EVENT":
+		c.handleEventWireMessage(subID, msg)
+	case "OK":
+		eventID, accepted, reason, ok := parseNostrOK(msg)
+		if ok && link != nil {
+			link.resolveOK(ws, eventID, accepted, reason)
+		}
+	case "CLOSED":
+		gotSubID, _, ok := parseNostrClosed(msg)
+		if ok && gotSubID == subID {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *NostrFrameConn) handleEventWireMessage(subID string, msg []json.RawMessage) {
+	if len(msg) < 3 {
 		return
 	}
-	var typ string
-	if err := json.Unmarshal(msg[0], &typ); err != nil || typ != "EVENT" {
+	gotSubID, ok := parseNostrSubID(msg)
+	if !ok || gotSubID != subID {
 		return
 	}
 	var ev nostrEvent
 	if err := json.Unmarshal(msg[2], &ev); err != nil {
 		return
 	}
-	if ev.Kind != NostrEphemeralKind || ev.ID == "" {
-		return
-	}
-	if !c.markEventSeen(ev.ID) {
-		return
-	}
-	decoded, err := base64.StdEncoding.DecodeString(ev.Content)
-	if err != nil || len(decoded) < nostrChunkHeaderBytes {
-		return
-	}
-	msgID := binary.BigEndian.Uint32(decoded[0:4])
-	idx := binary.BigEndian.Uint16(decoded[4:6])
-	total := binary.BigEndian.Uint16(decoded[6:8])
-	chunk := decoded[8:]
-	if total == 0 || idx >= total || len(chunk) > nostrChunkRawBytes {
-		return
-	}
-	if total == 1 {
-		if len(chunk) > MaxWireFrameBytes {
-			return
-		}
-		c.enqueueFrame(chunk)
-		return
-	}
-	full := c.reassembleChunk(msgID, idx, total, chunk)
-	if full != nil {
-		c.enqueueFrame(full)
-	}
-}
-
-func (c *NostrFrameConn) markEventSeen(id string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if _, exists := c.dedupSet[id]; exists {
-		return false
-	}
-	if len(c.dedupOrder) >= nostrDedupCap {
-		oldest := c.dedupOrder[0]
-		delete(c.dedupSet, oldest)
-		copy(c.dedupOrder, c.dedupOrder[1:])
-		c.dedupOrder = c.dedupOrder[:len(c.dedupOrder)-1]
-	}
-	c.dedupSet[id] = struct{}{}
-	c.dedupOrder = append(c.dedupOrder, id)
-	return true
-}
-
-func (c *NostrFrameConn) reassembleChunk(msgID uint32, idx, total uint16, chunk []byte) []byte {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	now := time.Now()
-	for id, r := range c.reassembly {
-		if now.Sub(r.seenAt) > nostrReassemblyTTL {
-			delete(c.reassembly, id)
-		}
-	}
-	r, ok := c.reassembly[msgID]
-	if !ok {
-		if len(c.reassembly) >= nostrMaxReassembly {
-			return nil
-		}
-		r = &nostrReassembly{
-			total:  total,
-			chunks: make(map[uint16][]byte, total),
-			seenAt: now,
-		}
-		c.reassembly[msgID] = r
-	}
-	if r.total != total {
-		return nil
-	}
-	if _, dup := r.chunks[idx]; !dup {
-		if r.bytes+len(chunk) > MaxWireFrameBytes {
-			delete(c.reassembly, msgID)
-			return nil
-		}
-		cp := make([]byte, len(chunk))
-		copy(cp, chunk)
-		r.chunks[idx] = cp
-		r.bytes += len(chunk)
-	}
-	r.seenAt = now
-	if len(r.chunks) < int(total) {
-		return nil
-	}
-	out := make([]byte, 0, r.bytes)
-	for i := uint16(0); i < total; i++ {
-		part, ok := r.chunks[i]
-		if !ok {
-			return nil
-		}
-		out = append(out, part...)
-	}
-	delete(c.reassembly, msgID)
-	return out
-}
-
-func (c *NostrFrameConn) enqueueFrame(frame []byte) {
-	cp := make([]byte, len(frame))
-	copy(cp, frame)
-	select {
-	case c.inFrames <- cp:
-	default:
-	}
+	c.handleIncomingEvent(ev)
 }
 
 // SendFrame splits frame into relay-safe chunks, signs each chunk with a fresh
@@ -374,6 +360,9 @@ func (c *NostrFrameConn) SendFrame(ctx context.Context, frame []byte) error {
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	var msgIDBuf [4]byte
 	if _, err := rand.Read(msgIDBuf[:]); err != nil {
@@ -412,34 +401,108 @@ func (c *NostrFrameConn) SendFrame(ctx context.Context, frame []byte) error {
 		if err != nil {
 			return err
 		}
-		if err := c.publishToRelays(ctx, wireMsg); err != nil {
+		if err := c.publishToRelays(ctx, ev.ID, wireMsg); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (c *NostrFrameConn) publishToRelays(ctx context.Context, wireMsg []byte) error {
-	var okCount atomic.Int32
-	var wg sync.WaitGroup
+func (c *NostrFrameConn) startPublishTask() bool {
+	c.pubMu.RLock()
+	if c.closed.Load() {
+		c.pubMu.RUnlock()
+		return false
+	}
+	c.pubWG.Add(1)
+	c.pubMu.RUnlock()
+	return true
+}
+
+// publishToRelays fans out wireMsg across all relay links with bounded
+// per-relay write and NIP-01 OK ACK deadlines, returning nil as soon as any
+// relay returns a matching OK true without waiting for slow sibling relays.
+func (c *NostrFrameConn) publishToRelays(ctx context.Context, eventID string, wireMsg []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.closed.Load() || c.ctx.Err() != nil {
+		return ErrClosed
+	}
+
+	writeTimeout := nostrEffectiveTimeout(nostrWriteTimeout, ctx)
+	ackTimeout := nostrEffectiveTimeout(nostrOKTimeout, ctx)
+	resCh := make(chan error, len(c.links))
+	// Keep successful fan-out alive for slow siblings, but cancel unfinished
+	// publications on caller failure. Every worker still has bounded deadlines
+	// and is joined by Close, including workers left after early success.
+	workCtx, cancel := context.WithCancel(c.ctx)
+	if dl, ok := ctx.Deadline(); ok {
+		cancel()
+		workCtx, cancel = context.WithDeadline(c.ctx, dl)
+	}
+	accepted := false
+	defer func() {
+		if !accepted {
+			cancel()
+		}
+	}()
+	var remaining atomic.Int32
+	remaining.Store(int32(len(c.links)))
+
+	launched := 0
 	for _, link := range c.links {
 		link := link
-		wg.Add(1)
+		if !c.startPublishTask() {
+			return ErrClosed
+		}
+		launched++
 		go func() {
-			defer wg.Done()
-			if err := link.writeText(ctx, wireMsg); err == nil {
-				okCount.Add(1)
-			}
+			defer c.pubWG.Done()
+			defer func() {
+				if remaining.Add(-1) == 0 {
+					cancel()
+				}
+			}()
+			resCh <- link.publishEvent(workCtx, eventID, wireMsg, writeTimeout, ackTimeout)
 		}()
 	}
-	wg.Wait()
-	if okCount.Load() > 0 {
-		return nil
+
+	var firstErr error
+	pending := launched
+	for pending > 0 {
+		select {
+		case err := <-resCh:
+			pending--
+			if err == nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				accepted = true
+				return nil
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.ctx.Done():
+			return ErrClosed
+		}
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return ErrBearerFailed
+	if c.closed.Load() || c.ctx.Err() != nil {
+		return ErrClosed
+	}
+	if firstErr == nil {
+		return ErrBearerFailed
+	}
+	if errors.Is(firstErr, ErrBearerFailed) {
+		return firstErr
+	}
+	return fmt.Errorf("%w: %w", ErrBearerFailed, firstErr)
 }
 
 // RecvFrame returns the next reassembled Layer 2 frame from the relay pool.
@@ -459,92 +522,17 @@ func (c *NostrFrameConn) RecvFrame(ctx context.Context) ([]byte, error) {
 
 // Close stops all relay worker goroutines and closes active WebSockets.
 func (c *NostrFrameConn) Close() error {
-	if c.closed.Swap(true) {
+	c.pubMu.Lock()
+	alreadyClosed := c.closed.Swap(true)
+	c.pubMu.Unlock()
+	if alreadyClosed {
 		return nil
 	}
 	c.cancel()
 	for _, link := range c.links {
 		link.setWS(nil)
 	}
+	c.pubWG.Wait()
 	c.wg.Wait()
 	return nil
-}
-
-func normalizeNostrRelays(relays []string) ([]string, error) {
-	seen := make(map[string]bool)
-	var out []string
-	for _, raw := range relays {
-		u := strings.TrimSpace(raw)
-		if u == "" || seen[u] {
-			continue
-		}
-		parsed, err := url.Parse(u)
-		if err != nil || (parsed.Scheme != "ws" && parsed.Scheme != "wss") || parsed.Host == "" {
-			return nil, fmt.Errorf("%w: invalid nostr relay URL %q (must be ws:// or wss://)", ErrInvalidTransport, raw)
-		}
-		seen[u] = true
-		out = append(out, u)
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("%w: nostr requires at least one relay URL", ErrInvalidTransport)
-	}
-	return out, nil
-}
-
-type nostrDriver struct{}
-
-func (nostrDriver) Name() string                { return "nostr" }
-func (nostrDriver) Tier() p2pwire.TransportMode { return p2pwire.ModeP2PPrivacyTier1 }
-
-func (nostrDriver) Validate(spec TransportSpec, _ bool) error {
-	relays := spec.Relays
-	if len(relays) == 0 && strings.TrimSpace(spec.URL) != "" {
-		relays = []string{spec.URL}
-	}
-	if _, err := normalizeNostrRelays(relays); err != nil {
-		return err
-	}
-	if _, err := ParseSlotHex(spec.SlotIn); err != nil {
-		return fmt.Errorf("%w: nostr slot_in: %v", ErrInvalidTransport, err)
-	}
-	if _, err := ParseSlotHex(spec.SlotOut); err != nil {
-		return fmt.Errorf("%w: nostr slot_out: %v", ErrInvalidTransport, err)
-	}
-	return nil
-}
-
-func (nostrDriver) Dial(ctx context.Context, spec TransportSpec, dc DialContext) (FrameConn, error) {
-	relays := spec.Relays
-	if len(relays) == 0 && strings.TrimSpace(spec.URL) != "" {
-		relays = []string{spec.URL}
-	}
-	slotIn, err := ParseSlotHex(spec.SlotIn)
-	if err != nil {
-		return nil, err
-	}
-	slotOut, err := ParseSlotHex(spec.SlotOut)
-	if err != nil {
-		return nil, err
-	}
-	return DialNostrRelays(ctx, relays, dc.TLSConfig, slotOut, slotIn)
-}
-
-func (nostrDriver) Listen(ctx context.Context, spec TransportSpec, lc ListenContext) (Listener, error) {
-	relays := spec.Relays
-	if len(relays) == 0 && strings.TrimSpace(spec.URL) != "" {
-		relays = []string{spec.URL}
-	}
-	slotIn, err := ParseSlotHex(spec.SlotIn)
-	if err != nil {
-		return nil, err
-	}
-	slotOut, err := ParseSlotHex(spec.SlotOut)
-	if err != nil {
-		return nil, err
-	}
-	fc, err := DialNostrRelays(ctx, relays, lc.TLSConfig, slotOut, slotIn)
-	if err != nil {
-		return nil, err
-	}
-	return newSingleSharedListener(fc, strings.Join(relays, ",")), nil
 }

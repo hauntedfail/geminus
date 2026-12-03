@@ -1,13 +1,96 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/hauntedfail/geminus/internal/p2pwire"
 )
 
-const maxBridgeSessionWorkers = 16
+type bridgeReplayKey struct {
+	targetPeer string
+	sessionID  string
+	turnNonce  string
+}
+
+type bridgeReplayGuard struct {
+	mu    sync.Mutex
+	max   int
+	seen  map[bridgeReplayKey]struct{}
+	order []bridgeReplayKey
+}
+
+func newBridgeReplayGuard(max int) *bridgeReplayGuard {
+	if max < 1 {
+		max = 1
+	}
+	return &bridgeReplayGuard{
+		max:  max,
+		seen: make(map[bridgeReplayKey]struct{}),
+	}
+}
+
+func (g *bridgeReplayGuard) checkAndMark(targetPeer, sessionID, turnNonce string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	key := bridgeReplayKey{
+		targetPeer: targetPeer,
+		sessionID:  sessionID,
+		turnNonce:  turnNonce,
+	}
+	if _, dup := g.seen[key]; dup {
+		return false
+	}
+	g.seen[key] = struct{}{}
+	g.order = append(g.order, key)
+	if len(g.seen) > g.max {
+		oldest := g.order[0]
+		g.order = g.order[1:]
+		delete(g.seen, oldest)
+	}
+	return true
+}
+
+type boundedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.buf.Len() < b.max {
+		rem := b.max - b.buf.Len()
+		if len(p) > rem {
+			b.buf.Write(p[:rem])
+		} else {
+			b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *boundedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(b.buf.String())
+}
+
+const (
+	maxBridgeSessionWorkers = 16
+	bridgeIdleWorkerTTL     = 30 * time.Minute
+)
+
+type bridgePoolEntry struct {
+	worker   *bridgeWorker
+	inFlight atomic.Int32
+	lastUsed atomic.Int64
+}
 
 type bridgeEvent struct {
 	Type          string                `json:"type"`
@@ -31,12 +114,13 @@ type bridgeEvent struct {
 // instances so concurrent P2P terminals execute in parallel while preserving
 // each session's native agent continuity and sharing one replay guard.
 type bridgeWorkerPool struct {
-	mu              sync.Mutex
-	template        *bridgeWorker
-	sharedReplay    *bridgeReplayGuard
-	workers         map[string]*bridgeWorker
-	order           []string
-	closed          bool
+	mu           sync.Mutex
+	template     *bridgeWorker
+	sharedReplay *bridgeReplayGuard
+	workers      map[string]*bridgePoolEntry
+	order        []string
+	closed       bool
+	idleTTL      time.Duration
 }
 
 func newBridgeWorkerPool(cmdline, localPeerPubHex, ownerPubHex, storeDir string) (*bridgeWorkerPool, error) {
@@ -47,30 +131,73 @@ func newBridgeWorkerPool(cmdline, localPeerPubHex, ownerPubHex, storeDir string)
 	return &bridgeWorkerPool{
 		template:     tmpl,
 		sharedReplay: tmpl.replay,
-		workers:      make(map[string]*bridgeWorker),
+		workers:      make(map[string]*bridgePoolEntry),
+		idleTTL:      bridgeIdleWorkerTTL,
 	}, nil
 }
 
-func (p *bridgeWorkerPool) workerForSession(sessionID string) *bridgeWorker {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
+func (p *bridgeWorkerPool) reapIdleLocked(now time.Time) []*bridgeWorker {
+	if p.idleTTL <= 0 {
 		return nil
 	}
+	var evicted []*bridgeWorker
+	keep := p.order[:0]
+	for _, k := range p.order {
+		e := p.workers[k]
+		if e == nil {
+			continue
+		}
+		last := time.Unix(0, e.lastUsed.Load())
+		if e.inFlight.Load() == 0 && !last.IsZero() && now.Sub(last) >= p.idleTTL {
+			delete(p.workers, k)
+			evicted = append(evicted, e.worker)
+			continue
+		}
+		keep = append(keep, k)
+	}
+	p.order = keep
+	return evicted
+}
+
+func (p *bridgeWorkerPool) acquireWorker(sessionID string) *bridgePoolEntry {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	now := time.Now()
+	toClose := p.reapIdleLocked(now)
+
 	key := sessionID
 	if key == "" {
 		key = "_default"
 	}
-	if w, ok := p.workers[key]; ok {
+	if e, ok := p.workers[key]; ok {
+		e.inFlight.Add(1)
+		e.lastUsed.Store(now.UnixNano())
 		p.touchLocked(key)
-		return w
+		p.mu.Unlock()
+		for _, old := range toClose {
+			go func(w *bridgeWorker) { _ = w.Close() }(old)
+		}
+		return e
 	}
-	var evict *bridgeWorker
 	if len(p.order) >= maxBridgeSessionWorkers {
-		oldest := p.order[0]
-		p.order = p.order[1:]
-		evict = p.workers[oldest]
-		delete(p.workers, oldest)
+		// Prefer evicting the oldest idle worker so active turns keep continuity.
+		victimIdx := 0
+		for i, k := range p.order {
+			if e := p.workers[k]; e != nil && e.inFlight.Load() == 0 {
+				victimIdx = i
+				break
+			}
+		}
+		victimKey := p.order[victimIdx]
+		copy(p.order[victimIdx:], p.order[victimIdx+1:])
+		p.order = p.order[:len(p.order)-1]
+		if victim := p.workers[victimKey]; victim != nil {
+			toClose = append(toClose, victim.worker)
+		}
+		delete(p.workers, victimKey)
 	}
 	argvCopy := append([]string(nil), p.template.argv...)
 	w := &bridgeWorker{
@@ -79,12 +206,17 @@ func (p *bridgeWorkerPool) workerForSession(sessionID string) *bridgeWorker {
 		ownerPubHex:     p.template.ownerPubHex,
 		replay:          p.sharedReplay,
 	}
-	p.workers[key] = w
+	e := &bridgePoolEntry{worker: w}
+	e.inFlight.Store(1)
+	e.lastUsed.Store(now.UnixNano())
+	p.workers[key] = e
 	p.order = append(p.order, key)
-	if evict != nil {
-		go func(old *bridgeWorker) { _ = old.Close() }(evict)
+	p.mu.Unlock()
+
+	for _, old := range toClose {
+		go func(oldW *bridgeWorker) { _ = oldW.Close() }(old)
 	}
-	return w
+	return e
 }
 
 func (p *bridgeWorkerPool) touchLocked(key string) {
@@ -102,11 +234,15 @@ func (p *bridgeWorkerPool) Execute(ctx context.Context, prompt p2pwire.PromptEnv
 }
 
 func (p *bridgeWorkerPool) ExecuteInteractive(ctx context.Context, prompt p2pwire.PromptEnvelope, emit func(string), askOwner AskCallback) (string, error) {
-	w := p.workerForSession(prompt.SessionID)
-	if w == nil {
+	e := p.acquireWorker(prompt.SessionID)
+	if e == nil {
 		return "", ErrClosed
 	}
-	return w.ExecuteInteractive(ctx, prompt, emit, askOwner)
+	defer func() {
+		e.lastUsed.Store(time.Now().UnixNano())
+		e.inFlight.Add(-1)
+	}()
+	return e.worker.ExecuteInteractive(ctx, prompt, emit, askOwner)
 }
 
 func (p *bridgeWorkerPool) Close() error {
@@ -117,8 +253,8 @@ func (p *bridgeWorkerPool) Close() error {
 	}
 	p.closed = true
 	toClose := make([]*bridgeWorker, 0, len(p.workers)+1)
-	for _, w := range p.workers {
-		toClose = append(toClose, w)
+	for _, e := range p.workers {
+		toClose = append(toClose, e.worker)
 	}
 	p.workers = nil
 	p.order = nil

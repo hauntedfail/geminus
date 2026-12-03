@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -242,18 +241,11 @@ func runP2PWithConfig(ctx context.Context, cfg p2pConfig, ota p2pOTA, in io.Read
 		}
 		return 1, ""
 	}
-	activeEP := &epHolder{}
-	defer func() {
-		if activeEP.ep != nil && activeEP.ep.Bearer != nil {
-			_ = activeEP.ep.Bearer.Close()
-		} else {
-			_ = bearer.Close()
-		}
-	}()
 
 	ep, err := p2p.DialSession(hsCtx, bearer, localID, peerPub, tier, store)
 	hsCancel()
 	if err != nil {
+		_ = bearer.Close()
 		hint := ""
 		if cfg.allowLegacyHint && cfg.peerName != "" {
 			hint = fmt.Sprintf(" (fail-closed; retry or run: geminus --legacy-honcho %s)", sanitize(cfg.peerName))
@@ -266,68 +258,18 @@ func runP2PWithConfig(ctx context.Context, cfg p2pConfig, ota p2pOTA, in io.Read
 		return 1, ""
 	}
 
-	activeEP.ep = ep
-	var coverWg sync.WaitGroup
-	coverCtx, coverCancel := context.WithCancel(runCtx)
-	if cfg.cover {
-		coverWg.Add(1)
-		go func() {
-			defer coverWg.Done()
-			ticker := time.NewTicker(p2pCoverInterval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-coverCtx.Done():
-					return
-				case <-ticker.C:
-					tickCtx, tickCancel := context.WithTimeout(coverCtx, cfg.timeout)
-					curEP := activeEP.current()
-					if curEP == nil {
-						tickCancel()
-						return
-					}
-					err := curEP.SendEncrypted(tickCtx, p2pwire.StreamInteractive, p2pcrypto.FrameKindCover, nil)
-					tickCancel()
-					if err != nil {
-						return
-					}
-				}
-			}
-		}()
-	}
-	defer func() {
-		coverCancel()
-		coverWg.Wait()
-	}()
+	conn := newP2PConnector(runCtx, cfg, localID, peerPub, tier, store, ep)
+	defer conn.Close()
 
-	if code, nextPeer, usedLive := runP2PLive(runCtx, activeEP, localID, peerPub, ownerPriv, cfg, tier, store, ota, in, out, errw); usedLive {
+	if code, nextPeer, usedLive := runP2PLive(runCtx, conn, ownerPriv, cfg, tier, store, ota, in, out, errw); usedLive {
 		return code, nextPeer
 	}
-	return runP2PLoop(runCtx, activeEP, localID, peerPub, ownerPriv, cfg, tier, store, ota, in, out, errw)
-}
-
-type epHolder struct {
-	mu sync.RWMutex
-	ep *p2p.Endpoint
-}
-
-func (h *epHolder) current() *p2p.Endpoint {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.ep
-}
-
-func (h *epHolder) set(ep *p2p.Endpoint) {
-	h.mu.Lock()
-	h.ep = ep
-	h.mu.Unlock()
+	return runP2PLoop(runCtx, conn, ownerPriv, cfg, tier, store, ota, in, out, errw)
 }
 
 func runP2PLoop(
 	ctx context.Context,
-	holder *epHolder,
-	localID *p2pcrypto.PeerIdentity,
-	peerPub p2pcrypto.PeerPublic,
+	conn *p2pConnector,
 	ownerPriv ed25519.PrivateKey,
 	cfg p2pConfig,
 	tier p2pwire.TransportMode,
@@ -336,7 +278,7 @@ func runP2PLoop(
 	in io.Reader,
 	out, errw io.Writer,
 ) (int, string) {
-	ep := holder.current()
+	ep := conn.Endpoint()
 	fp := ep.RemotePub.Fingerprint()
 	peerShort := hex.EncodeToString(fp[:8])
 	tierLabel := p2pTierLabel(tier)
@@ -350,6 +292,7 @@ func runP2PLoop(
 
 	var otaTicker *time.Ticker
 	var otaTick <-chan time.Time
+	disableP2POTA(tier, &ota, &otaTicker, &otaTick)
 	lastNotified := ""
 	if ota != nil {
 		if newer, auto := ota.CheckNewer(ctx); newer != "" {
@@ -424,7 +367,17 @@ func runP2PLoop(
 				continue
 			}
 		case line == "/proof":
-			fmt.Fprintln(out, ep.SecurityProof(ownerPub).FormatDetailed())
+			if cur := conn.Endpoint(); cur != nil {
+				fmt.Fprintln(out, cur.SecurityProof(ownerPub).FormatDetailed())
+			}
+			continue
+		case line == "/reconnect":
+			fmt.Fprintln(out, "◆ reconnecting P2P session…")
+			if _, rerr := conn.Reconnect(ctx); rerr != nil {
+				fmt.Fprintf(errw, "geminus: p2p: reconnect failed: %v\n", rerr)
+			} else {
+				fmt.Fprintln(out, "◆ P2P reconnected (fresh Noise_IK session)")
+			}
 			continue
 		case line == "/status":
 			storeState := "off"
@@ -435,9 +388,13 @@ func runP2PLoop(
 			if ota != nil {
 				otaState = ota.Summary()
 			}
+			bearerKind := "closed"
+			if cur := conn.Endpoint(); cur != nil && cur.Bearer != nil {
+				bearerKind = cur.Bearer.Kind()
+			}
 			fmt.Fprintf(out,
-				"p2p status: mode=%s bearer=%s peer=%s session=%s runtime=%s %s cwd=%s turn_timeout=%s turns=%d cover=%t store=%s honcho=disabled ota=%s\n",
-				tierLabel, ep.Bearer.Kind(), peerShort, sessionID, cfg.runtime, formatP2PTuningSummary(cfg), cfg.cwd, turnTimeout, turns, cfg.cover, storeState, otaState,
+				"p2p status: mode=%s transport=%s bearer=%s peer=%s session=%s runtime=%s %s cwd=%s turn_timeout=%s turns=%d reconnects=%d cover=%t store=%s honcho=disabled ota=%s\n",
+				tierLabel, p2pTransportName(cfg), bearerKind, peerShort, sessionID, cfg.runtime, formatP2PTuningSummary(cfg), cfg.cwd, turnTimeout, turns, conn.ReconnectCount(), cfg.cover, storeState, otaState,
 			)
 			continue
 		case line == "/update" || strings.HasPrefix(line, "/update "):
@@ -457,23 +414,22 @@ func runP2PLoop(
 			}
 			continue
 		case line == "/help":
-			fmt.Fprintln(out, "p2p commands: /persona [NAME], /transport [name], /proof, /status, /runtime [name], /model [name|reset], /effort [level|reset], /mode [auto|read-only|accept-edits|bypass|manual], /cwd [path], /update [status|channel|pin|unpin|versions|auto], /new [session-id], /quit, /help")
+			fmt.Fprintln(out, "p2p commands: /persona [NAME], /transport [name], /reconnect, /proof, /status, /runtime [name], /model [name|reset], /effort [level|reset], /mode [auto|read-only|accept-edits|bypass|manual], /cwd [path], /update [status|channel|pin|unpin|versions|auto], /new [session-id], /quit, /help")
 			continue
 		case line == "/transport" || strings.HasPrefix(line, "/transport "):
 			arg := strings.TrimSpace(strings.TrimPrefix(line, "/transport"))
 			if arg == "" {
 				names := sortedTransportNames(cfg.transports)
-				fmt.Fprintf(out, "p2p transport: active=%s (%s) available=[%s]\n", cfg.transportName, ep.Bearer.Kind(), strings.Join(names, ", "))
+				fmt.Fprintf(out, "p2p transport: active=%s (%s) available=[%s]\n", p2pTransportName(cfg), conn.Endpoint().Bearer.Kind(), strings.Join(names, ", "))
 				continue
 			}
-			newEP, newTier, serr := switchP2PTransport(ctx, ep, &cfg, arg, localID, peerPub, store)
+			newEP, serr := switchP2PSessionTransport(ctx, conn, &cfg, arg, &ota, &otaTicker, &otaTick, nil)
 			if serr != nil {
 				fmt.Fprintf(errw, "geminus: p2p: transport switch failed: %v\n", serr)
 				continue
 			}
 			ep = newEP
-			holder.set(ep)
-			tier = newTier
+			tier = conn.Tier()
 			tierLabel = p2pTierLabel(tier)
 			fmt.Fprintf(out, "p2p transport switched: %s (%s · %s · session %s preserved)\n", cfg.transportName, tierLabel, ep.Bearer.Kind(), sessionID)
 			fmt.Fprintln(out, ep.SecurityProof(ownerPub).FormatBanner())
@@ -504,7 +460,7 @@ func runP2PLoop(
 		if peerLabel == "" {
 			peerLabel = peerShort
 		}
-		reply, err := ep.SendPromptAndRecvInteractive(turnCtx, ownerPriv, prompt, func(delta string) {
+		reply, err := conn.SendTurn(turnCtx, ownerPriv, prompt, func(delta string) {
 			streamed.WriteString(delta)
 			fmt.Fprint(out, delta)
 		}, func(askCtx context.Context, ask p2pwire.AskPayload) (string, error) {
@@ -513,6 +469,8 @@ func runP2PLoop(
 			}
 			decision, _ := promptAskInLineMode(askCtx, lines, out, peerLabel, ask)
 			return decision, nil
+		}, func(status string) {
+			fmt.Fprintln(out, "◆ "+status)
 		})
 		turnCancel()
 		if err != nil {
@@ -524,7 +482,7 @@ func runP2PLoop(
 			} else {
 				fmt.Fprintf(errw, "geminus: p2p: %v\n", err)
 			}
-			if errors.Is(err, p2pwire.ErrFailClosed) || ctx.Err() != nil {
+			if ctx.Err() != nil || (errors.Is(err, p2pwire.ErrFailClosed) && conn.IsClosed()) {
 				return 1, ""
 			}
 			continue
@@ -545,9 +503,12 @@ func runP2PLoop(
 
 		turns++
 		if store != nil {
-			if signed, sErr := p2pwire.SignPrompt(ownerPriv, ep.RemotePub.SignPub, prompt); sErr == nil {
-				if aErr := store.Append(sessionID, signed); aErr != nil {
-					fmt.Fprintf(errw, "geminus: p2p: store prompt: %v\n", aErr)
+			curEp := conn.Endpoint()
+			if curEp != nil {
+				if signed, sErr := p2pwire.SignPrompt(ownerPriv, curEp.RemotePub.SignPub, prompt); sErr == nil {
+					if aErr := store.Append(sessionID, signed); aErr != nil {
+						fmt.Fprintf(errw, "geminus: p2p: store prompt: %v\n", aErr)
+					}
 				}
 			}
 			if aErr := store.Append(sessionID, p2pStoredReply{

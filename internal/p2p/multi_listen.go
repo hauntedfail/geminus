@@ -172,6 +172,7 @@ func ServeMultiListeners(
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, len(listeners))
+	replay := newMsg1ReplayGuard(msg1ReplayCapacity)
 
 	for _, ln := range listeners {
 		ln := ln
@@ -180,9 +181,9 @@ func ServeMultiListeners(
 			defer wg.Done()
 			var err error
 			if ln.IsShared() {
-				err = serveSharedListenerLoop(runCtx, ln, localID, allowedPeers, tier, store, ownerPubs, emitCover, newMsg1ReplayGuard(msg1ReplayCapacity), handler)
+				err = serveSharedListenerLoop(runCtx, ln, localID, allowedPeers, tier, store, ownerPubs, emitCover, replay, handler)
 			} else {
-				err = serveStreamListenerLoop(runCtx, ln, localID, allowedPeers, tier, store, ownerPubs, emitCover, connTimeout, handler)
+				err = serveStreamListenerLoop(runCtx, ln, localID, allowedPeers, tier, store, ownerPubs, emitCover, connTimeout, replay, handler)
 			}
 			if err != nil && runCtx.Err() == nil {
 				select {
@@ -256,6 +257,7 @@ func serveStreamListenerLoop(
 	ownerPubs []ed25519.PublicKey,
 	emitCover bool,
 	connTimeout time.Duration,
+	replay *msg1ReplayGuard,
 	handler InteractiveTurnHandler,
 ) error {
 	var connWG sync.WaitGroup
@@ -278,7 +280,7 @@ func serveStreamListenerLoop(
 
 			hsCtx, hsCancel := context.WithTimeout(ctx, connTimeout)
 			stopHS := context.AfterFunc(hsCtx, func() { _ = fc.Close() })
-			ep, err := AcceptSession(hsCtx, fc, localID, allowedPeers, tier, store)
+			ep, err := acceptSessionGuarded(hsCtx, fc, localID, allowedPeers, tier, store, replay)
 			stopHS()
 			hsCancel()
 			if err != nil {

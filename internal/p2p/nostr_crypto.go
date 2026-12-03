@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 )
 
@@ -16,17 +17,18 @@ import (
 // in Layer 2 (Noise_IK + Double Ratchet) and Layer 3 (Ed25519 owner records).
 
 var (
-	secpP, _      = new(big.Int).SetString("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F", 16)
-	secpN, _      = new(big.Int).SetString("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", 16)
-	secpGx, _     = new(big.Int).SetString("79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798", 16)
-	secpGy, _     = new(big.Int).SetString("483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8", 16)
-	secpSqrtExp   = new(big.Int).Rsh(new(big.Int).Add(secpP, big.NewInt(1)), 2) // (p+1)/4
-	secpSeven     = big.NewInt(7)
-	secpThree     = big.NewInt(3)
-	secpTwo       = big.NewInt(2)
-	secpOne       = big.NewInt(1)
-	secpZero      = big.NewInt(0)
-	errInvalidKey = errors.New("p2p: invalid secp256k1 key")
+	secpP, _             = new(big.Int).SetString("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F", 16)
+	secpN, _             = new(big.Int).SetString("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", 16)
+	secpGx, _            = new(big.Int).SetString("79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798", 16)
+	secpGy, _            = new(big.Int).SetString("483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8", 16)
+	secpSqrtExp          = new(big.Int).Rsh(new(big.Int).Add(secpP, big.NewInt(1)), 2) // (p+1)/4
+	secpSeven            = big.NewInt(7)
+	secpThree            = big.NewInt(3)
+	secpTwo              = big.NewInt(2)
+	secpOne              = big.NewInt(1)
+	secpZero             = big.NewInt(0)
+	errInvalidKey        = errors.New("p2p: invalid secp256k1 key")
+	errInvalidNostrEvent = errors.New("p2p: invalid nostr event")
 )
 
 type secpPoint struct {
@@ -309,4 +311,50 @@ func nostrSignEphemeralEvent(kind int, tags [][]string, content string, now int6
 		Content:   content,
 		Sig:       hex.EncodeToString(sigBytes[:]),
 	}, nil
+}
+
+func decodeLowerHexExact(s string, wantBytes int) ([]byte, error) {
+	if len(s) != wantBytes*2 {
+		return nil, fmt.Errorf("%w: unexpected hex length %d (want %d)", errInvalidNostrEvent, len(s), wantBytes*2)
+	}
+	raw, err := hex.DecodeString(s)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid hex: %w", errInvalidNostrEvent, err)
+	}
+	if hex.EncodeToString(raw) != s {
+		return nil, fmt.Errorf("%w: non-canonical hex case", errInvalidNostrEvent)
+	}
+	return raw, nil
+}
+
+// nostrVerifyEvent strictly verifies NIP-01 canonical lowercase hex fields,
+// SHA-256 event ID commitment, and BIP-340 Schnorr signature validity.
+func nostrVerifyEvent(ev nostrEvent) error {
+	idRaw, err := decodeLowerHexExact(ev.ID, 32)
+	if err != nil {
+		return fmt.Errorf("p2p: nostr: event id: %w", err)
+	}
+	pubRaw, err := decodeLowerHexExact(ev.PubKey, 32)
+	if err != nil {
+		return fmt.Errorf("p2p: nostr: event pubkey: %w", err)
+	}
+	sigRaw, err := decodeLowerHexExact(ev.Sig, 64)
+	if err != nil {
+		return fmt.Errorf("p2p: nostr: event sig: %w", err)
+	}
+	computed, err := nostrComputeEventID(ev.PubKey, ev.CreatedAt, ev.Kind, ev.Tags, ev.Content)
+	if err != nil {
+		return fmt.Errorf("p2p: nostr: compute event id: %w", err)
+	}
+	if !bytes.Equal(computed[:], idRaw) {
+		return fmt.Errorf("p2p: nostr: event id mismatch: %w", errInvalidNostrEvent)
+	}
+	var pub32 [32]byte
+	var sig64 [64]byte
+	copy(pub32[:], pubRaw)
+	copy(sig64[:], sigRaw)
+	if !nostrSchnorrVerify(pub32, computed, sig64) {
+		return fmt.Errorf("p2p: nostr: invalid bip340 signature: %w", errInvalidNostrEvent)
+	}
+	return nil
 }

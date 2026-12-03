@@ -5,7 +5,9 @@ package p2p
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync"
 
@@ -13,6 +15,20 @@ import (
 )
 
 func tsnetAvailable() bool { return true }
+
+func tsnetUserLogf(format string, args ...any) {
+	if os.Stderr == nil {
+		return
+	}
+	msg := fmt.Sprintf(format, args...)
+	if msg == "" {
+		return
+	}
+	if !strings.HasSuffix(msg, "\n") {
+		msg += "\n"
+	}
+	_, _ = fmt.Fprint(os.Stderr, "tsnet: "+msg)
+}
 
 func newTailscaleServer(spec TransportSpec, defaultHostname string) *tsnet.Server {
 	hostname := strings.TrimSpace(spec.Hostname)
@@ -25,7 +41,7 @@ func newTailscaleServer(spec TransportSpec, defaultHostname string) *tsnet.Serve
 		AuthKey:    resolveTailscaleAuthKey(spec),
 		ControlURL: strings.TrimSpace(spec.ControlURL),
 		Logf:       func(string, ...any) {},
-		UserLogf:   func(string, ...any) {},
+		UserLogf:   tsnetUserLogf,
 	}
 }
 

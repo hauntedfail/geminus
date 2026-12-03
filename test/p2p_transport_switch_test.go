@@ -163,11 +163,16 @@ func (m *e2eMockNostrRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				m.subs[ws][sid] = f.P[0]
 				m.mu.Unlock()
 			}
+			eose, _ := json.Marshal([]any{"EOSE", sid})
+			_ = ws.writeText(eose)
 		case "EVENT":
 			var ev struct {
+				ID   string     `json:"id"`
 				Tags [][]string `json:"tags"`
 			}
 			_ = json.Unmarshal(arr[1], &ev)
+			okMsg, _ := json.Marshal([]any{"OK", ev.ID, true, ""})
+			_ = ws.writeText(okMsg)
 			var pTag string
 			for _, tag := range ev.Tags {
 				if len(tag) >= 2 && tag[0] == "p" {
@@ -254,6 +259,7 @@ func TestP2PTransportSwitchAcrossRelayNostrTailscale(t *testing.T) {
 	nodeCtx, nodeCancel := context.WithCancel(ctx)
 	nodeErr := make(chan error, 1)
 	go func() {
+		defer close(nodeErr)
 		nodeErr <- p2p.ServeMultiListeners(
 			nodeCtx,
 			[]p2p.TransportSpec{

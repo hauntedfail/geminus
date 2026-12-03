@@ -70,6 +70,20 @@ func sortedTransportNames(m map[string]p2p.TransportSpec) []string {
 	return out
 }
 
+func p2pTransportName(cfg p2pConfig) string {
+	if cfg.transportName != "" {
+		return cfg.transportName
+	}
+	if cfg.transportSpec != nil {
+		return cfg.transportSpec.NormalizedDriver()
+	}
+	spec, _, err := legacyTransportSpecFromConfig(cfg)
+	if err != nil {
+		return "unknown"
+	}
+	return spec.NormalizedDriver()
+}
+
 func transportSpecSummary(spec p2p.TransportSpec) string {
 	switch spec.NormalizedDriver() {
 	case "nostr":
@@ -136,6 +150,9 @@ func resolveP2PConfigSpec(cfg p2pConfig) (p2p.TransportSpec, p2pwire.TransportMo
 		if spec.Tier == 0 && cfg.tier != 0 {
 			spec.Tier = cfg.tier
 		}
+		if cfg.tier == 2 && spec.NormalizedDriver() != "tor" {
+			return p2p.TransportSpec{}, 0, errors.New("--p2p-tier 2 forbids direct transports (use a tor transport)")
+		}
 		_, tier, err := p2p.DefaultRegistry().Validate(spec, false)
 		if err != nil {
 			return p2p.TransportSpec{}, 0, err
@@ -179,12 +196,12 @@ func dialP2PBearer(
 }
 
 // switchP2PTransport performs an explicit human OperatorSwitch to targetName,
-// establishing a fresh PQ Noise_IK session over the new bearer before closing
-// the old bearer so sessionID continuity is preserved and errors fail closed
+// establishing a fresh PQ Noise_IK session over the new bearer. The connector
+// owns publication and old-bearer cleanup; errors fail closed
 // without any silent fallback to Honcho or plaintext.
 func switchP2PTransport(
 	ctx context.Context,
-	currentEP *p2p.Endpoint,
+	activeTier p2pwire.TransportMode,
 	cfg *p2pConfig,
 	targetName string,
 	localID *p2pcrypto.PeerIdentity,
@@ -202,7 +219,7 @@ func switchP2PTransport(
 		}
 		return nil, 0, fmt.Errorf("transport %q is not configured (available: %s)", name, strings.Join(sortedTransportNames(cfg.transports), ", "))
 	}
-	if cfg.tier == 2 && spec.NormalizedDriver() != "tor" {
+	if (cfg.tier == 2 || activeTier == p2pwire.ModeP2PPrivacyTier2) && spec.NormalizedDriver() != "tor" {
 		return nil, 0, errors.New("fail-closed: Tier 2 session forbids switching to a non-anonymous transport")
 	}
 
@@ -223,8 +240,8 @@ func switchP2PTransport(
 	}
 	newEP.Policy.OperatorSwitch(newTier)
 
-	if currentEP != nil && currentEP.Bearer != nil {
-		_ = currentEP.Bearer.Close()
+	if newTier == p2pwire.ModeP2PPrivacyTier2 {
+		cfg.tier = 2
 	}
 	cp := spec
 	cfg.transportName = name

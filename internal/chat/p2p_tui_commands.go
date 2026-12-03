@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/p2p"
 	"github.com/hauntedfail/geminus/internal/p2pwire"
 )
 
@@ -15,7 +14,7 @@ func handleP2PLiveCommand(
 	ctx context.Context,
 	lv *live,
 	pr *Printer,
-	ep *p2p.Endpoint,
+	conn *p2pConnector,
 	ownerPub ed25519.PublicKey,
 	cfg *p2pConfig,
 	tierLabel, peerShort string,
@@ -48,7 +47,17 @@ func handleP2PLiveCommand(
 
 	switch cmd {
 	case "/proof":
-		pr.line(ep.SecurityProof(ownerPub).FormatDetailed())
+		if cur := conn.Endpoint(); cur != nil {
+			pr.line(cur.SecurityProof(ownerPub).FormatDetailed())
+		}
+		return "", "", true
+	case "/reconnect":
+		pr.line(pr.accent("◆ ") + "reconnecting P2P session…")
+		if _, err := conn.Reconnect(ctx); err != nil {
+			pr.line(pr.fail("✗ reconnect failed: " + sanitize(err.Error())))
+		} else {
+			pr.line(pr.accent("◆ ") + "P2P reconnected (fresh Noise_IK session)")
+		}
 		return "", "", true
 	case "/status":
 		storeState := "off"
@@ -59,25 +68,29 @@ func handleP2PLiveCommand(
 		if ota != nil {
 			otaState = ota.Summary()
 		}
+		bearerKind := "closed"
+		if cur := conn.Endpoint(); cur != nil && cur.Bearer != nil {
+			bearerKind = cur.Bearer.Kind()
+		}
 		pr.line(fmt.Sprintf(
-			"p2p status: mode=%s bearer=%s peer=%s session=%s runtime=%s %s cwd=%s turn_timeout=%s turns=%d cover=%t store=%s honcho=disabled ota=%s",
-			tierLabel, ep.Bearer.Kind(), peerShort, *sessionID, cfg.runtime, formatP2PTuningSummary(*cfg), cfg.cwd, turnTimeout, turns, cfg.cover, storeState, otaState,
+			"p2p status: mode=%s transport=%s bearer=%s peer=%s session=%s runtime=%s %s cwd=%s turn_timeout=%s turns=%d reconnects=%d cover=%t store=%s honcho=disabled ota=%s",
+			tierLabel, p2pTransportName(*cfg), bearerKind, peerShort, *sessionID, cfg.runtime, formatP2PTuningSummary(*cfg), cfg.cwd, turnTimeout, turns, conn.ReconnectCount(), cfg.cover, storeState, otaState,
 		))
 		return "", "", true
 	case "/help":
-		pr.line("p2p commands: /persona [NAME], /transport [NAME], /harness [ID], /model [NAME|reset], /effort [LEVEL|reset], /mode [MODE], /cwd [DIR], !cd [DIR], !pwd, /new [ID], /proof, /status, /update [...], /post-human [on|off], /clawd [on|off], /quit")
+		pr.line("p2p commands: /persona [NAME], /transport [NAME], /reconnect, /harness [ID], /model [NAME|reset], /effort [LEVEL|reset], /mode [MODE], /cwd [DIR], !cd [DIR], !pwd, /new [ID], /proof, /status, /update [...], /post-human [on|off], /clawd [on|off], /quit")
 		return "", "", true
 	case "/transport", "/transports":
 		if arg != "" {
 			if strings.EqualFold(arg, cfg.transportName) {
-				pr.line(pr.dim("already using transport " + cfg.transportName + " (" + ep.Bearer.Kind() + ")"))
+				pr.line(pr.dim("already using transport " + cfg.transportName + " (" + conn.Endpoint().Bearer.Kind() + ")"))
 				return "", "", true
 			}
 			return "", strings.ToLower(arg), true
 		}
 		names := sortedTransportNames(cfg.transports)
 		if len(names) == 0 {
-			pr.line(pr.dim("active transport: " + ep.Bearer.Kind() + " (no alternate transports configured)"))
+			pr.line(pr.dim("active transport: " + conn.Endpoint().Bearer.Kind() + " (no alternate transports configured)"))
 			return "", "", true
 		}
 		items := make([]menuItem, 0, len(names))
@@ -265,7 +278,7 @@ func handleP2PLiveCommand(
 		pr.line(pr.accent("◆ ") + fmt.Sprintf("Clawd mode: %t", next))
 		return "", "", true
 	case "/update":
-		if ota == nil {
+		if ota == nil || conn.Tier() == p2pwire.ModeP2PPrivacyTier2 {
 			pr.line(pr.dim("p2p ota: disabled in strict privacy mode (use `geminus update` outside --p2p)"))
 			return "", "", true
 		}

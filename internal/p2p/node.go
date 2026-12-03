@@ -28,152 +28,6 @@ type Endpoint struct {
 	sendMu    sync.Mutex
 }
 
-// DialSession performs a Hybrid PQ Noise_IK initiator handshake over bearer,
-// promotes UDP endpoints to rotating one-time session BTP tags, and returns
-// a live fail-closed P2P Endpoint.
-func DialSession(
-	ctx context.Context,
-	bearer FrameConn,
-	local *p2pcrypto.PeerIdentity,
-	remote p2pcrypto.PeerPublic,
-	tier p2pwire.TransportMode,
-	store *p2pwire.LocalStore,
-) (*Endpoint, error) {
-	if !tier.IsPrivacyP2P() {
-		return nil, p2pwire.ErrFailClosed
-	}
-	pol := p2pwire.NewPolicy(tier)
-	hs, msg1, err := p2pcrypto.NewInitiatorHandshake(local, remote)
-	if err != nil {
-		return nil, err
-	}
-	defer hs.Close()
-	if err := bearer.SendFrame(ctx, msg1); err != nil {
-		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
-		return nil, fmt.Errorf("%w: send msg1: %v", p2pwire.ErrFailClosed, err)
-	}
-	const maxRelayStaleFrames = 16
-	toleratesStale := bearerToleratesStaleFrames(bearer)
-	dg, isDG := bearer.(DatagramSessionBearer)
-	var keys *p2pcrypto.SessionKeys
-	var peerSrc any
-	for attempt := 0; ; attempt++ {
-		var msg2 []byte
-		if isDG {
-			msg2, peerSrc, err = dg.RecvFrameWithSource(ctx)
-		} else {
-			msg2, err = bearer.RecvFrame(ctx)
-		}
-		if err != nil {
-			_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
-			return nil, fmt.Errorf("%w: recv msg2: %v", p2pwire.ErrFailClosed, err)
-		}
-		if !toleratesStale {
-			keys, err = hs.Complete(msg2)
-			if err != nil {
-				return nil, err
-			}
-			break
-		}
-		keys, err = hs.TryComplete(msg2)
-		if err == nil {
-			break
-		}
-		if attempt >= maxRelayStaleFrames || (!errors.Is(err, p2pcrypto.ErrHandshakeInvalid) && !errors.Is(err, p2pcrypto.ErrHandshakeAuthFail)) {
-			return nil, err
-		}
-	}
-	if isDG {
-		dg.CommitSource(peerSrc)
-		if err := dg.ActivateSessionTags(keys.DemuxRoot, true); err != nil {
-			return nil, err
-		}
-	}
-	return &Endpoint{
-		Bearer:    bearer,
-		Session:   p2pcrypto.NewSession(keys, true),
-		LocalID:   local,
-		RemotePub: remote,
-		Policy:    pol,
-		Store:     store,
-		DemuxRoot: keys.DemuxRoot,
-	}, nil
-}
-
-// AcceptSession completes a Hybrid PQ Noise_IK responder handshake over bearer
-// against an explicit pinned allowlist of authorized peers.
-func AcceptSession(
-	ctx context.Context,
-	bearer FrameConn,
-	local *p2pcrypto.PeerIdentity,
-	allowedPeers []p2pcrypto.PeerPublic,
-	tier p2pwire.TransportMode,
-	store *p2pwire.LocalStore,
-) (*Endpoint, error) {
-	if !tier.IsPrivacyP2P() {
-		return nil, p2pwire.ErrFailClosed
-	}
-	pol := p2pwire.NewPolicy(tier)
-	var msg1 []byte
-	var peerSrc any
-	var err error
-	if dg, ok := bearer.(DatagramSessionBearer); ok {
-		dg.ResetHandshakeTags()
-		msg1, peerSrc, err = dg.RecvFrameWithSource(ctx)
-	} else {
-		msg1, err = bearer.RecvFrame(ctx)
-	}
-	if err != nil {
-		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
-		return nil, fmt.Errorf("%w: recv msg1: %v", p2pwire.ErrFailClosed, err)
-	}
-	return acceptSessionFromMsg1(ctx, bearer, local, allowedPeers, tier, store, msg1, peerSrc)
-}
-
-func acceptSessionFromMsg1(
-	ctx context.Context,
-	bearer FrameConn,
-	local *p2pcrypto.PeerIdentity,
-	allowedPeers []p2pcrypto.PeerPublic,
-	tier p2pwire.TransportMode,
-	store *p2pwire.LocalStore,
-	msg1 []byte,
-	peerSrc any,
-) (*Endpoint, error) {
-	if !tier.IsPrivacyP2P() {
-		return nil, p2pwire.ErrFailClosed
-	}
-	pol := p2pwire.NewPolicy(tier)
-	keys, remote, msg2, err := p2pcrypto.AcceptResponderHandshake(local, allowedPeers, msg1)
-	if err != nil {
-		return nil, err
-	}
-	dg, isDG := bearer.(DatagramSessionBearer)
-	if isDG {
-		dg.ResetHandshakeTags()
-		dg.CommitSource(peerSrc)
-		if err := dg.PrepareSessionRecvTags(keys.DemuxRoot, false); err != nil {
-			return nil, err
-		}
-	}
-	if err := bearer.SendFrame(ctx, msg2); err != nil {
-		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
-		return nil, fmt.Errorf("%w: send msg2: %v", p2pwire.ErrFailClosed, err)
-	}
-	if isDG {
-		dg.ActivateSessionSendTags(keys.DemuxRoot, false)
-	}
-	return &Endpoint{
-		Bearer:    bearer,
-		Session:   p2pcrypto.NewSession(keys, false),
-		LocalID:   local,
-		RemotePub: remote,
-		Policy:    pol,
-		Store:     store,
-		DemuxRoot: keys.DemuxRoot,
-	}, nil
-}
-
 // SendEncrypted seals payload into a strictly bucket-padded Layer 2 frame and sends it.
 func (e *Endpoint) SendEncrypted(ctx context.Context, streamClass, kind uint8, payload []byte) error {
 	e.sendMu.Lock()
@@ -184,7 +38,7 @@ func (e *Endpoint) SendEncrypted(ctx context.Context, streamClass, kind uint8, p
 	}
 	if err := e.Bearer.SendFrame(ctx, frame); err != nil {
 		_ = e.Policy.ApplyAutomatic(p2pwire.EventNetworkDrop)
-		return fmt.Errorf("%w: %v", p2pwire.ErrFailClosed, err)
+		return fmt.Errorf("%w: %w", p2pwire.ErrFailClosed, err)
 	}
 	return nil
 }
@@ -205,7 +59,7 @@ func (e *Endpoint) RecvEncrypted(ctx context.Context) (*p2pcrypto.DecodedFrame, 
 		}
 		if err != nil {
 			_ = e.Policy.ApplyAutomatic(p2pwire.EventNetworkDrop)
-			return nil, fmt.Errorf("%w: %v", p2pwire.ErrFailClosed, err)
+			return nil, fmt.Errorf("%w: %w", p2pwire.ErrFailClosed, err)
 		}
 		dec, err := e.Session.Open(raw)
 		if err != nil {
@@ -480,7 +334,7 @@ func (e *Endpoint) SendPromptAndRecvInteractive(
 		return "", err
 	}
 	if err := e.SendEncrypted(ctx, p2pwire.StreamInteractive, p2pcrypto.FrameKindData, raw); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", ErrPromptNotSent, err)
 	}
 	for {
 		dec, err := e.RecvEncrypted(ctx)
@@ -494,6 +348,12 @@ func (e *Endpoint) SendPromptAndRecvInteractive(
 		if err := p2pwire.VerifyPeerRecord(rec, e.RemotePub.SignPub); err != nil {
 			return "", err
 		}
+		// Discard stale frames belonging to a previous timed-out or canceled turn
+		// so a surviving connection stays cleanly synchronized across turns.
+		if (rec.SessionID != "" && rec.SessionID != prompt.SessionID) ||
+			(rec.TurnNonce != "" && rec.TurnNonce != prompt.TurnNonce) {
+			continue
+		}
 		switch rec.Kind {
 		case "stream_delta":
 			var d struct {
@@ -503,9 +363,6 @@ func (e *Endpoint) SendPromptAndRecvInteractive(
 				onDelta(d.Delta)
 			}
 		case "ask":
-			if rec.SessionID != prompt.SessionID || rec.TurnNonce != prompt.TurnNonce {
-				continue
-			}
 			var ask p2pwire.AskPayload
 			if err := json.Unmarshal(rec.Body, &ask); err != nil || strings.TrimSpace(ask.RequestID) == "" {
 				return "", p2pwire.ErrInvalidEnvelope

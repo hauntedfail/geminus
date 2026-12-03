@@ -18,9 +18,11 @@ import (
 const (
 	// udpChunkPayloadSize keeps every UDP datagram (16B BTP tag + 8B masked hdr + 1024B = 1048B)
 	// strictly below the 1280-byte IPv6 minimum MTU floor while matching declared buckets.
-	udpChunkPayloadSize = p2pcrypto.BucketMedium // 1024
-	udpOuterHdrSize     = p2pcrypto.DemuxTagSize + 8
-	udpAckFlag          = uint16(0x8000)
+	udpChunkPayloadSize     = p2pcrypto.BucketMedium // 1024
+	udpOuterHdrSize         = p2pcrypto.DemuxTagSize + 8
+	udpAckFlag              = uint16(0x8000)
+	maxUDPReassemblyEntries = 64
+	udpInboundQueueLen      = 256
 )
 
 // maskHeader XORs the 8-byte chunk header with a per-datagram mask derived from
@@ -109,7 +111,7 @@ func NewUDPPeerEndpoint(
 		sendIntroDir:  sendIntroDir,
 		sendIntroSlot: introStart,
 		peerKey:       peerKey,
-		inFrames:      make(chan udpInboundFrame, 64),
+		inFrames:      make(chan udpInboundFrame, udpInboundQueueLen),
 		reassembly:    make(map[uint32]*udpReassembly),
 		closeCh:       make(chan struct{}),
 	}
@@ -357,13 +359,30 @@ func (u *UDPPeerEndpoint) readLoop() {
 		u.mu.Lock()
 		ra := u.reassembly[msgID]
 		if ra == nil {
-			if len(u.reassembly) > 64 {
-				// Evict stale partial frames.
+			if len(u.reassembly) >= maxUDPReassemblyEntries {
+				// Evict stale partial frames first, then evict the oldest entry
+				// so incomplete-chunk floods cannot grow memory unboundedly.
 				now := time.Now()
 				for k, v := range u.reassembly {
 					if now.Sub(v.seenAt) > 10*time.Second {
 						delete(u.reassembly, k)
 					}
+				}
+				for len(u.reassembly) >= maxUDPReassemblyEntries {
+					var oldestID uint32
+					var oldestAt time.Time
+					first := true
+					for k, v := range u.reassembly {
+						if first || v.seenAt.Before(oldestAt) {
+							oldestID = k
+							oldestAt = v.seenAt
+							first = false
+						}
+					}
+					if first {
+						break
+					}
+					delete(u.reassembly, oldestID)
 				}
 			}
 			ra = &udpReassembly{
@@ -424,6 +443,11 @@ func (u *UDPPeerEndpoint) JitteredUnicastProbe(ctx context.Context, target *net.
 	}
 	u.remoteAddr.Store(target)
 	return nil
+}
+
+// IsClosed reports whether the UDP socket has closed.
+func (u *UDPPeerEndpoint) IsClosed() bool {
+	return u.closed.Load()
 }
 
 // Close shuts down the UDP socket.

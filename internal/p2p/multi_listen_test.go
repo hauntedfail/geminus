@@ -163,6 +163,173 @@ func TestServeMultiListenersTier2RejectsClearnet(t *testing.T) {
 	}
 }
 
+// A msg1 accepted on the relay must not replace a live UDP session.
+func TestServeMultiListenersRejectsCrossListenerReplay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	relay := NewBlindRelayServer("/v1/events")
+	srv := httptest.NewServer(http.HandlerFunc(relay.ServeHTTP))
+	defer srv.Close()
+	u := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/events"
+	a, b := makeTestSlotPair(0x31, 0x32)
+	server, _ := p2pcrypto.GenerateIdentity()
+	client, _ := p2pcrypto.GenerateIdentity()
+	ownerPub, ownerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	interrupted := make(chan struct{}, 1)
+	handler := func(turnCtx context.Context, p p2pwire.PromptEnvelope, _ func(string), _ AskCallback) (string, error) {
+		if p.Payload == "active" {
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-turnCtx.Done():
+				interrupted <- struct{}{}
+				return "", turnCtx.Err()
+			}
+		}
+		return p.Payload, nil
+	}
+	ready := make(chan string, 2)
+	out := &lineNotifyWriter{buf: &bytes.Buffer{}, ch: ready}
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeMultiListeners(ctx, []TransportSpec{
+			{Driver: "udp", Addr: "127.0.0.1:0"},
+			{Driver: "relay", URL: u, SlotIn: hex.EncodeToString(a[:]), SlotOut: hex.EncodeToString(b[:])},
+		}, server, []p2pcrypto.PeerPublic{client.Public()}, p2pwire.ModeP2PPrivacyTier1,
+			nil, []ed25519.PublicKey{ownerPub}, false, time.Second, handler, out)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("serve: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Error("serve did not stop")
+		}
+	}()
+	var addr string
+	for range 2 {
+		select {
+		case line := <-ready:
+			if strings.HasPrefix(line, "READY UDP-DIRECT ") {
+				addr = strings.TrimPrefix(line, "READY UDP-DIRECT ")
+			}
+		case <-ctx.Done():
+			t.Fatal("listeners did not become ready")
+		}
+	}
+	rc, err := DialRelay1HopContext(ctx, u, nil, a, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	hs, msg1, err := p2pcrypto.NewInitiatorHandshake(client, server.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hs.Close()
+	if err := rc.SendFrame(ctx, msg1); err != nil {
+		t.Fatal(err)
+	}
+	msg2, err := rc.RecvFrame(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hs.Complete(msg2); err != nil {
+		t.Fatal(err)
+	}
+	dc := DialContext{LocalID: client, RemotePub: server.Public()}
+	fc, tier, err := DialTransport(ctx, TransportSpec{Driver: "udp", Addr: addr}, dc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fc.Close()
+	ep, err := DialSession(ctx, fc, client, server.Public(), tier, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turnDone := make(chan error, 1)
+	go func() {
+		result, err := ep.SendPromptAndRecv(ctx, ownerPriv, p2pwire.PromptEnvelope{
+			SessionID: "cross-listener-replay", TurnNonce: "active", Runtime: "hermes", CWD: ".", Payload: "active", Timestamp: time.Now().Unix(),
+		}, nil)
+		if err == nil && result != "active" {
+			err = errors.New("wrong active turn result")
+		}
+		turnDone <- err
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("active turn did not start")
+	}
+	attacker, _, err := DialTransport(ctx, TransportSpec{Driver: "udp", Addr: addr}, dc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer attacker.Close()
+	if err := attacker.SendFrame(ctx, msg1); err != nil {
+		t.Fatal(err)
+	}
+	probeCtx, probeCancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer probeCancel()
+	if _, err := attacker.RecvFrame(probeCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cross-listener replay received msg2 or unexpected error: %v", err)
+	}
+	select {
+	case <-interrupted:
+		t.Fatal("replay interrupted active session")
+	default:
+	}
+	close(release)
+	select {
+	case err := <-turnDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("active turn did not complete")
+	}
+	result, err := ep.SendPromptAndRecv(ctx, ownerPriv, p2pwire.PromptEnvelope{
+		SessionID: "cross-listener-replay", TurnNonce: "next", Runtime: "hermes", CWD: ".", Payload: "next", Timestamp: time.Now().Unix(),
+	}, nil)
+	if err != nil || result != "next" {
+		t.Fatalf("session disrupted after replay: %q %v", result, err)
+	}
+}
+
+func TestMsg1ReplayGuardAtomicAdmission(t *testing.T) {
+	guard := newMsg1ReplayGuard(16)
+	var wg sync.WaitGroup
+	accepted := make(chan bool, 32)
+	for range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			guard.Seen([]byte("same-authenticated-msg1"))
+			accepted <- guard.RecordIfNew([]byte("same-authenticated-msg1"))
+		}()
+	}
+	wg.Wait()
+	close(accepted)
+	n := 0
+	for ok := range accepted {
+		if ok {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("admitted %d copies, want 1", n)
+	}
+}
+
 type lineNotifyWriter struct {
 	mu  sync.Mutex
 	buf *bytes.Buffer
