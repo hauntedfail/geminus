@@ -64,29 +64,73 @@ def _is_session_lock_error(detail: str) -> bool:
 
 # ----- signatures ------------------------------------------------------------------
 
+PRESENCE_KEY = "geminus_presence"
+PRESENCE_FRESH = 60.0
+VALID_MODES = ("", "auto", "read-only", "accept-edits", "bypass", "manual")
+
+
 def _digest(value: str) -> str:
     """A free-form value inside a label: hashed, so it cannot run into the fields around it."""
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def prompt_label(session: str, persona: str, harness: str, human: str, nonce: str, cwd: str,
-                 model: str = "", effort: str = "") -> str:
-    """Binds a prompt to its conversation, target, author, the directory it is to run in, and the
-    model and effort it asks for. All of these are part of what the owner signed: metadata alone
-    could be rewritten by anyone holding the Honcho token.
-
-    The settings part is there only when one is set, so a prompt without settings is signed the
-    way it was before settings existed and a 0.5 bridge still runs it. Adding a setting to such a
-    prompt, or taking the settings off one that has them, changes the label and so fails."""
+                 model: str = "", effort: str = "", mode: str = "") -> str:
+    """Binds a prompt to its conversation, target, author, directory, and optional model/effort/mode."""
     label = f"geminus-prompt:{session}:{persona}:{harness}:{human}:{nonce}:{_digest(cwd)}"
-    if model or effort:
+    if model or effort or mode:
         label += f":{_digest(model)}:{_digest(effort)}"
+        if mode:
+            label += f":{_digest(mode)}"
     return label
 
 
 def output_label(session: str, turn: str, seq: int, final: bool, ok: bool, native: str) -> str:
     """Binds a piece of output to its turn, position and the agent program's session id."""
     return f"geminus-output:{session}:{turn}:{seq}:{int(final)}:{int(ok)}:{_digest(native)}"
+
+
+def questions_digest(questions: list[dict] | None) -> str:
+    """Deterministic SHA-256 hex digest over structured AskQuestion items matching Go wire.QuestionsDigest."""
+    if not questions:
+        return ""
+    lines: list[str] = []
+    for q in questions:
+        qid = str(q.get("id") or "")
+        header = str(q.get("header") or "")
+        qtext = str(q.get("question") or "")
+        multi = 1 if q.get("multi_select") else 0
+        other = 1 if q.get("allow_other") else 0
+        opts = []
+        for o in q.get("options") or ():
+            if isinstance(o, dict):
+                opts.append(f"{_digest(str(o.get('label') or ''))}:{_digest(str(o.get('description') or ''))}")
+        lines.append(f"{_digest(qid)}|{_digest(header)}|{_digest(qtext)}|{multi}|{other}|{','.join(opts)}")
+    return _digest("\n".join(lines))
+
+
+def ask_label(session: str, turn: str, request: str, question: str, choices: str) -> str:
+    return f"geminus-ask:{session}:{turn}:{request}:{_digest(question)}:{_digest(choices)}"
+
+
+def ask_question_label(session: str, turn: str, request: str, question: str, choices: str,
+                       ask_kind: str = "", q_digest: str = "") -> str:
+    base = ask_label(session, turn, request, question, choices)
+    if not ask_kind and not q_digest:
+        return base
+    return f"{base}:{_digest(ask_kind)}:{_digest(q_digest)}"
+
+
+def answer_label(session: str, turn: str, request: str, human: str) -> str:
+    return f"geminus-answer:{session}:{turn}:{request}:{human}"
+
+
+def state_label(session: str, turn: str, phase: str) -> str:
+    return f"geminus-state:{session}:{turn}:{phase}"
+
+
+def presence_label(human: str, session: str) -> str:
+    return f"geminus-presence:{human}:{session}"
 
 
 def node_label(peer: str) -> str:
@@ -111,9 +155,11 @@ _EFFORT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z")
 
 
 def valid_setting(kind: str, value: object) -> bool:
-    """Whether value may be passed on as a model or an effort. The empty string means "not set"."""
+    """Whether value may be passed on as a model, an effort, or a mode. The empty string means "not set"."""
     if not isinstance(value, str):
         return False
+    if kind == "mode":
+        return value in VALID_MODES
     return value == "" or bool((_MODEL if kind == "model" else _EFFORT).match(value))
 
 
@@ -148,6 +194,7 @@ class Harness:
     # program has no such option. Nothing here writes the program's own configuration.
     model: tuple = ()
     effort: tuple = ()
+    mode: tuple = ()
     # For a program that takes a setting inside the session instead: (setting, the line that sets
     # it, the line that goes back to the program's own or "" if it has none). The line is sent as a
     # turn of its own before the prompt and must change that session only.
@@ -157,7 +204,17 @@ class Harness:
     def options(self) -> tuple:
         """The settings geminus may pass to this program."""
         said = {name for name, _, _ in self.inline}
-        return tuple(name for name, how in (("model", self.model), ("effort", self.effort)) if how or name in said)
+        tuned = tuple(name for name, how in (("model", self.model), ("effort", self.effort)) if how or name in said)
+        return tuned + (("mode",) if self.mode else ())
+
+    def mode_args(self, level: str) -> list[str]:
+        norm = (level or "").strip().lower()
+        if norm in ("", "auto"):
+            return []
+        for name, args in self.mode:
+            if name == norm:
+                return list(args)
+        return []
 
     def preludes(self, asked: dict, ever: dict, *, hermes_providers=()) -> list:
         """The lines to send in the session before a prompt: (setting, line). ``asked`` is what the
@@ -235,10 +292,18 @@ HARNESSES = (
     # Hermes fixes model and reasoning when a session is created and refuses them as options on
     # every later run; its own slash commands change them for that session only.
     Harness("hermes", "Hermes Agent", "hermes",
-            inline=(("model", "/model {}", ""), ("effort", "/reasoning {}", "/reasoning reset"))),
-    Harness("claude", "Claude Code", "claude", model=("--model", "{}"), effort=("--effort", "{}")),
+            inline=(("model", "/model {}", ""), ("effort", "/reasoning {}", "/reasoning reset")),
+            mode=(("bypass", ("--yolo",)),)),
+    Harness("claude", "Claude Code", "claude", model=("--model", "{}"), effort=("--effort", "{}"),
+            mode=(("read-only", ("--permission-mode", "plan")),
+                  ("accept-edits", ("--permission-mode", "acceptEdits")),
+                  ("bypass", ("--permission-mode", "bypassPermissions")),
+                  ("manual", ("--permission-mode", "default")))),
     Harness("codex", "Codex", "codex", output="codex", model=("-m", "{}"),
-            effort=("-c", 'model_reasoning_effort="{}"')),
+            effort=("-c", 'model_reasoning_effort="{}"'),
+            mode=(("read-only", ("--sandbox", "read-only")),
+                  ("accept-edits", ("--sandbox", "workspace-write")),
+                  ("bypass", ("--dangerously-bypass-approvals-and-sandbox",)))),
     Harness("grok", "Grok", "grok", output="grok", model=("-m", "{}"), effort=("--reasoning-effort", "{}")),
     Harness("pi", "pi", "pi", model=("--model", "{}"), effort=("--thinking", "{}")),
     # OpenCode has no effort option; its model name can carry a variant (provider/model#variant).
@@ -633,11 +698,25 @@ class Api:
     def set_peer_metadata(self, peer: str, key: str, value: object) -> None:
         self._mailbox.set_peer_metadata(peer, key, value)
 
+    def peers(self) -> dict[str, dict]:
+        found: dict[str, dict] = {}
+        for page in range(1, MAX_PAGES + 1):
+            result = self._call("POST", f"/peers/list?page={page}&size={PAGE}", {})
+            items = result.get("items") if isinstance(result, dict) else None
+            if not isinstance(items, list):
+                break
+            for item in items:
+                if isinstance(item, dict) and item.get("id"):
+                    found[str(item["id"])] = item
+            if len(items) < PAGE:
+                break
+        return found
+
 
 # ----- the node card ---------------------------------------------------------------
 
 PROTOCOL_VERSION = 1
-BRIDGE_CAPABILITIES = ("ed25519", "model_menu", "multi_pubkey", "provider_model")
+BRIDGE_CAPABILITIES = ("ask_question", "ed25519", "model_menu", "multi_pubkey", "provider_model")
 
 
 def caps_label(peer: str) -> str:
@@ -908,7 +987,9 @@ class Bridge:
         self.default_cwd = str(settings.get("cwd") or Path.home())
         self.extra_args = settings.get("args") if isinstance(settings.get("args"), dict) else {}
         self.timeout = float(settings.get("timeout") or DEFAULT_TIMEOUT)
+        self.ask_deadline_seconds = float(settings.get("ask_deadline_seconds") or 1800.0)
         self.human_auth = str(settings.get("human_auth") or "dual").lower()
+        self._residents: dict = {}
 
     def directory(self, asked: str) -> str:
         """Where a conversation runs: the directory its owner named, read as they would type it on
@@ -1202,12 +1283,12 @@ class Bridge:
             return False
         if info.get("persona") != self.cfg.me:
             return False
-        model, effort = meta.get("model", ""), meta.get("effort", "")
-        if not valid_setting("model", model) or not valid_setting("effort", effort):
-            self._refuse(sid, message, "the model or effort is not a usable name")
+        model, effort, mode = meta.get("model", ""), meta.get("effort", ""), meta.get("mode", "")
+        if not valid_setting("model", model) or not valid_setting("effort", effort) or not valid_setting("mode", mode):
+            self._refuse(sid, message, "the model, effort, or mode is not a usable name")
             return False
         label = prompt_label(sid, self.cfg.me, str(info.get("harness") or ""), author, nonce,
-                             str(info.get("cwd") or ""), model, effort)
+                             str(info.get("cwd") or ""), model, effort, mode)
         ok_sig, sig_err = self._verify_human_prompt(author, content, label, sent_at, meta)
         if not ok_sig:
             self._refuse(sid, message, sig_err)
@@ -1353,8 +1434,8 @@ class Bridge:
             self._state(sid, message, "failed", "the working directory does not exist")
             return
 
-        # The owner's model and effort for this prompt; _runnable checked their form and signature.
-        asked = {name: message["metadata"][KIND].get(name, "") for name in ("model", "effort")}
+        # The owner's model, effort, and mode for this prompt; _runnable checked their form and signature.
+        asked = {name: message["metadata"][KIND].get(name, "") for name in ("model", "effort", "mode")}
         for name, value in asked.items():
             if value and name not in harness.options:
                 # Running it anyway would be a different run from the one the owner asked for.
@@ -1390,13 +1471,46 @@ class Bridge:
         if e2ee_url:
             publisher = StreamPublisher(e2ee_url, self.cfg.secret, sid, turn, clock=self._clock)
         log.info("geminus: running prompt %s of %s on %s", turn, sid, harness.id)
-        extra = tuple(str(a) for a in self.extra_args.get(harness.id) or ())
+        mode_extra = tuple(harness.mode_args(asked["mode"]))
+        extra = tuple(str(a) for a in self.extra_args.get(harness.id) or ()) + mode_extra
         tune = tuple(harness.tuning(asked["model"], asked["effort"]))
         native = self._native(sid, messages)
 
         use_stream_json = (self._run is run_prompt) and probe_stream_json(harness.id, binary, env=shell_env())
 
         def run(known, text=message["content"], sink=emit, *, allow_stream: bool = True):
+            if self._run is run_prompt and harness.id == "claude" and allow_stream:
+                from .honcho_ask import wait_honcho_answer
+                from .resident import Resident
+
+                human = str(info.get("human") or message.get("peer_id") or "")
+                res_obj = self._residents.get(sid)
+                if res_obj is not None and not res_obj.matches_config(
+                    cwd=cwd, mode=asked["mode"], model=asked["model"], effort=asked["effort"],
+                ):
+                    known = res_obj.native or known
+                    res_obj.stop()
+                    self._residents.pop(sid, None)
+                    res_obj = None
+                ask_cb = lambda payload: wait_honcho_answer(self, sid, turn, human, payload)
+                tool_cb = lambda line: on_event(StreamPiece("tool_use", text=line, tool="tool", detail=line))
+                if res_obj is None:
+                    res_obj = Resident(
+                        binary=binary, session=sid, cwd=cwd, ask=ask_cb, emit=sink, tool_line=tool_cb,
+                        mode=asked["mode"], model=asked["model"], effort=asked["effort"],
+                        native=known or "", extra_args=tuple(str(a) for a in self.extra_args.get(harness.id) or ()),
+                        env=shell_env(), ask_deadline_seconds=self.ask_deadline_seconds, clock=self._clock,
+                    )
+                    res_obj.start()
+                    self._residents[sid] = res_obj
+                else:
+                    res_obj.ask = ask_cb
+                    res_obj.emit = sink
+                    res_obj.tool_line = tool_cb
+                ans = res_obj.turn(text, timeout=self.timeout)
+                if not res_obj.alive():
+                    self._residents.pop(sid, None)
+                return Result(ans.ok, ans.native, ans.detail)
             if self._run is run_prompt:
                 return self._run(
                     harness, binary, sid, known, text, cwd=cwd, emit=sink, extra_args=extra,

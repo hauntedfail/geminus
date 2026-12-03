@@ -17,14 +17,21 @@ import (
 	"github.com/hauntedfail/geminus/internal/version"
 )
 
-// p2pLiveTurnEvent carries live streaming updates and completion from an
-// in-flight P2P turn goroutine back onto the single-threaded TUI event loop.
+type p2pLiveAskReply struct {
+	decision string
+	err      error
+}
+
+// p2pLiveTurnEvent carries live streaming updates, mid-turn interactive asks,
+// and completion from an in-flight P2P turn goroutine back onto the single-threaded TUI event loop.
 type p2pLiveTurnEvent struct {
-	turnID uint64
-	delta  string
-	done   bool
-	output string
-	err    error
+	turnID   uint64
+	delta    string
+	ask      *p2pwire.AskPayload
+	askReply chan p2pLiveAskReply
+	done     bool
+	output   string
+	err      error
 }
 
 // startP2PLive opens the exact same full-screen alternate-screen console used
@@ -278,13 +285,31 @@ func runP2PLive(
 
 		go func(id uint64, c context.Context, cancel context.CancelFunc, env p2pwire.PromptEnvelope) {
 			defer cancel()
-			reply, err := ep.SendPromptAndRecv(c, ownerPriv, env, func(delta string) {
+			reply, err := ep.SendPromptAndRecvInteractive(c, ownerPriv, env, func(delta string) {
 				if delta == "" {
 					return
 				}
 				select {
 				case turnEvents <- p2pLiveTurnEvent{turnID: id, delta: delta}:
 				case <-runCtx.Done():
+				}
+			}, func(askCtx context.Context, ask p2pwire.AskPayload) (string, error) {
+				askCopy := ask
+				replyCh := make(chan p2pLiveAskReply, 1)
+				select {
+				case turnEvents <- p2pLiveTurnEvent{turnID: id, ask: &askCopy, askReply: replyCh}:
+				case <-askCtx.Done():
+					return "deny", askCtx.Err()
+				case <-runCtx.Done():
+					return "deny", runCtx.Err()
+				}
+				select {
+				case ans := <-replyCh:
+					return ans.decision, ans.err
+				case <-askCtx.Done():
+					return "deny", askCtx.Err()
+				case <-runCtx.Done():
+					return "deny", runCtx.Err()
 				}
 			})
 			select {
@@ -386,6 +411,23 @@ func runP2PLive(
 				continue
 			}
 			lastSeen = time.Now()
+			if ev.ask != nil {
+				if tail := renderChunk("", true); tail != "" {
+					pr.write(tail)
+					if !strings.HasSuffix(tail, "\n") {
+						pr.line("")
+					}
+				}
+				decision, _ := promptAskInLive(runCtx, lv, pr, peerLabel, *ev.ask)
+				if ev.askReply != nil {
+					select {
+					case ev.askReply <- p2pLiveAskReply{decision: decision}:
+					default:
+					}
+				}
+				syncView()
+				continue
+			}
 			if !ev.done {
 				activeStreamed.WriteString(ev.delta)
 				if rendered := renderChunk(ev.delta, false); rendered != "" {

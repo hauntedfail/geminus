@@ -18,11 +18,24 @@ func (a *App) handle(line string) error {
 		return errors.New("permission question expired; no answer sent")
 	}
 	if a.pendingAsk != nil {
-		if choice, ok := parseAskAnswerFor(line, a.pendingAsk.Choices); ok {
-			return a.sendAnswer(choice)
-		}
-		if !isGeminusCommand(line) {
-			return fmt.Errorf("permission question pending: choose %s, a number, or /ask", strings.Join(askChoices(a.pendingAsk), " / "))
+		if a.pendingAsk.isQuestion() {
+			if !isGeminusCommand(line) {
+				qs := effectiveQuestions(a.pendingAsk.toAskPayload())
+				if len(qs) == 1 {
+					if ans, ok := resolveLineQuestionAnswer(line, qs[0]); ok {
+						return a.sendAnswer(encodeQuestionAnswer(map[string]string{qs[0].Question: ans}, false))
+					}
+					return a.sendAnswer(encodeQuestionAnswer(nil, true))
+				}
+				return a.sendAnswer(strings.TrimSpace(line))
+			}
+		} else {
+			if choice, ok := parseAskAnswerFor(line, a.pendingAsk.Choices); ok {
+				return a.sendAnswer(choice)
+			}
+			if !isGeminusCommand(line) {
+				return fmt.Errorf("permission question pending: choose %s, a number, or /ask", strings.Join(askChoices(a.pendingAsk), " / "))
+			}
 		}
 	}
 	if cmd, arg, ok := shellLine(line); ok {

@@ -34,6 +34,9 @@ type menuConfig struct {
 	customEmptyErr    string
 	initialValue      string
 	noSearch          bool
+	multiSelect       bool
+	startInCustom     bool
+	keepLiteralCustom bool
 	hotkeys           map[rune]string
 	items             []menuItem
 	validate          func(string) error
@@ -50,6 +53,7 @@ type selectMenu struct {
 	cfg          menuConfig
 	search       editor
 	filtered     []menuItem
+	selected     map[string]bool
 	matchCount   int
 	totalCount   int
 	cursor       int
@@ -70,7 +74,9 @@ func newSelectMenu(cfg menuConfig, done chan menuResult) *selectMenu {
 	}
 	m := &selectMenu{
 		cfg:        cfg,
+		selected:   map[string]bool{},
 		totalCount: total,
+		customMode: cfg.startInCustom,
 		done:       done,
 	}
 	m.refreshFilter(true)
@@ -213,6 +219,35 @@ func (m *selectMenu) move(delta int) {
 	m.cursor = (m.cursor + delta%n + n) % n
 }
 
+func (m *selectMenu) checkedValues() []string {
+	var out []string
+	for _, it := range m.cfg.items {
+		if !it.custom && m.selected[it.value] {
+			out = append(out, it.value)
+		}
+	}
+	return out
+}
+
+func (m *selectMenu) toggleIndex(idx int) (closed bool) {
+	if idx < 0 || idx >= len(m.filtered) {
+		return false
+	}
+	it := m.filtered[idx]
+	if it.custom {
+		return m.pickIndex(idx)
+	}
+	if m.selected == nil {
+		m.selected = map[string]bool{}
+	}
+	if m.selected[it.value] {
+		delete(m.selected, it.value)
+	} else {
+		m.selected[it.value] = true
+	}
+	return false
+}
+
 func (m *selectMenu) pickIndex(idx int) (closed bool) {
 	if idx < 0 || idx >= len(m.filtered) {
 		return false
@@ -226,6 +261,14 @@ func (m *selectMenu) pickIndex(idx int) (closed bool) {
 		}
 		m.errMsg = ""
 		return false
+	}
+	if m.cfg.multiSelect {
+		chosen := m.checkedValues()
+		if len(chosen) == 0 {
+			chosen = []string{it.value}
+		}
+		m.finish(strings.Join(chosen, ", "), true)
+		return true
 	}
 	m.finish(it.value, true)
 	return true
@@ -319,10 +362,16 @@ func (m *selectMenu) handleKey(k key) (closed bool) {
 		m.finish("", false)
 		return true
 	case keyRune:
+		if m.cfg.multiSelect && k.R == ' ' {
+			return m.toggleIndex(m.cursor)
+		}
 		if m.search.Empty() && k.R >= '1' && k.R <= '9' {
 			idx := int(k.R - '1')
 			if idx < len(m.filtered) {
 				m.cursor = idx
+				if m.cfg.multiSelect {
+					return m.toggleIndex(idx)
+				}
 				return m.pickIndex(idx)
 			}
 		}
@@ -391,6 +440,10 @@ func (m *selectMenu) handleCustomKey(k key) (closed bool) {
 		m.errMsg = ""
 		e.KillEnd()
 	case keyEsc:
+		if m.cfg.startInCustom {
+			m.finish("", false)
+			return true
+		}
 		m.customMode = false
 		m.errMsg = ""
 		e.Clear()
@@ -415,7 +468,7 @@ func (m *selectMenu) handleCustomKey(k key) (closed bool) {
 			}
 			return false
 		}
-		if val == "default" || val == "none" {
+		if !m.cfg.keepLiteralCustom && (val == "default" || val == "none") {
 			m.finish("", true)
 			return true
 		}
@@ -425,6 +478,11 @@ func (m *selectMenu) handleCustomKey(k key) (closed bool) {
 				return false
 			}
 		}
+		if m.cfg.multiSelect {
+			chosen := append(m.checkedValues(), val)
+			m.finish(strings.Join(chosen, ", "), true)
+			return true
+		}
 		m.finish(val, true)
 		return true
 	}
@@ -433,7 +491,7 @@ func (m *selectMenu) handleCustomKey(k key) (closed bool) {
 
 // renderMenu draws the rounded select option panel at the bottom of the screen.
 func renderMenu(in frameInput, m *selectMenu) frame {
-	if m.cfg.details != "" {
+	if m.cfg.details != "" && !m.customMode {
 		return renderPermissionMenu(in, m)
 	}
 	width := max(in.cols-1, 24)

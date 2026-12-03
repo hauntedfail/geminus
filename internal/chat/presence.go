@@ -9,21 +9,61 @@ import (
 	"strings"
 
 	"github.com/hauntedfail/geminus/internal/honcho"
+	"github.com/hauntedfail/geminus/internal/p2pwire"
 	"github.com/hauntedfail/geminus/internal/wire"
 )
 
 const askBoxPrompt = "allow / deny"
 
-// pendingAsk is a bridge-emitted permission question awaiting the owner's answer.
+// pendingAsk is a bridge-emitted permission or agent question awaiting the owner's answer.
 type pendingAsk struct {
-	Turn     string
-	Request  string
-	Tool     string
-	Question string
-	Detail   string
-	Choices  []string
-	Deadline int64
-	Prompted bool
+	Turn          string
+	Request       string
+	AskKind       string
+	Tool          string
+	Question      string
+	Detail        string
+	Choices       []string
+	Questions     []wire.AskQuestion
+	AllowFreeText bool
+	Deadline      int64
+	Prompted      bool
+}
+
+func (p *pendingAsk) isQuestion() bool {
+	if p == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(p.AskKind), p2pwire.AskKindQuestion) || len(p.Questions) > 0 || p.AllowFreeText
+}
+
+func (p *pendingAsk) toAskPayload() p2pwire.AskPayload {
+	qs := make([]p2pwire.AskQuestion, 0, len(p.Questions))
+	for _, q := range p.Questions {
+		opts := make([]p2pwire.AskOption, 0, len(q.Options))
+		for _, o := range q.Options {
+			opts = append(opts, p2pwire.AskOption{Label: o.Label, Description: o.Description})
+		}
+		qs = append(qs, p2pwire.AskQuestion{
+			ID:          q.ID,
+			Header:      q.Header,
+			Question:    q.Question,
+			Options:     opts,
+			MultiSelect: q.MultiSelect,
+			AllowOther:  q.AllowOther,
+		})
+	}
+	return p2pwire.AskPayload{
+		RequestID:     p.Request,
+		Kind:          p.AskKind,
+		Tool:          p.Tool,
+		Question:      p.Question,
+		Detail:        p.Detail,
+		Choices:       p.Choices,
+		Questions:     qs,
+		AllowFreeText: p.AllowFreeText,
+		Deadline:      p.Deadline,
+	}
 }
 
 // publishPresence writes a signed geminus_presence heartbeat to the human
@@ -100,8 +140,13 @@ func (a *App) genuineAsk(m honcho.Message, meta wire.Message) bool {
 		return false
 	}
 	choices := strings.Join(meta.Choices, ",")
-	if choices == "" {
+	if choices == "" && meta.AskKind != p2pwire.AskKindQuestion && len(meta.Questions) == 0 {
 		choices = "allow,deny"
+	}
+	if meta.AskKind != "" || len(meta.Questions) > 0 {
+		qDigest := wire.QuestionsDigest(meta.Questions)
+		label := wire.AskQuestionLabel(a.session, meta.Turn, meta.Request, m.Content, choices, meta.AskKind, qDigest)
+		return wire.Verify(a.Profile.Secret, m.Content, label, meta.TS, meta.Sig)
 	}
 	label := wire.AskLabel(a.session, meta.Turn, meta.Request, m.Content, choices)
 	return wire.Verify(a.Profile.Secret, m.Content, label, meta.TS, meta.Sig)
@@ -125,6 +170,9 @@ func (a *App) offeredAnswer(m honcho.Message, meta wire.Message, messages []honc
 		ask, ok := parseMeta(question)
 		if !ok || ask.Role != wire.RoleAsk || ask.Turn != meta.Turn || ask.Request != meta.Request || !a.genuineAsk(question, ask) {
 			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(ask.AskKind), p2pwire.AskKindQuestion) || len(ask.Questions) > 0 || ask.AllowFreeText {
+			return strings.TrimSpace(m.Content) != ""
 		}
 		for _, choice := range askChoices(&pendingAsk{Choices: ask.Choices}) {
 			if choice == m.Content {
@@ -222,6 +270,18 @@ func (a *App) promptPendingAsk() {
 		return
 	}
 	ask := a.pendingAsk
+	if ask.isQuestion() {
+		ask.Prompted = true
+		who := "bridge"
+		if a.cur != nil {
+			who = oneLine(a.cur.Name)
+		}
+		decision, _ := promptAskInLive(a.ctx, a.live, a.Out, who, ask.toAskPayload())
+		if err := a.sendAnswer(decision); err != nil {
+			a.Out.line(a.Out.fail("✗ " + err.Error()))
+		}
+		return
+	}
 	ask.Prompted = true
 	choices := askChoices(ask)
 	items := make([]menuItem, 0, len(choices))
@@ -319,16 +379,22 @@ func (a *App) sendAnswer(choice string) error {
 	if a.pendingAsk == nil {
 		return errors.New("no permission question is waiting for an answer")
 	}
-	choices := askChoices(a.pendingAsk)
-	valid := false
-	for _, c := range choices {
-		if c == choice {
-			valid = true
-			break
+	if a.pendingAsk.isQuestion() {
+		if strings.TrimSpace(choice) == "" {
+			return errors.New("answer must not be empty")
 		}
-	}
-	if !valid {
-		return fmt.Errorf("invalid answer %q: choose one of %s", choice, strings.Join(choices, ", "))
+	} else {
+		choices := askChoices(a.pendingAsk)
+		valid := false
+		for _, c := range choices {
+			if c == choice {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return fmt.Errorf("invalid answer %q: choose one of %s", choice, strings.Join(choices, ", "))
+		}
 	}
 	if a.session == "" || a.cur == nil {
 		a.clearPendingAsk()
