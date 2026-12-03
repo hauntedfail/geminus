@@ -269,8 +269,8 @@ func TestServeRelayAutoReconnectsAfterDrop(t *testing.T) {
 		relay.mu.Lock()
 		sc := relay.slots[slotC2S]
 		var sub *wsConn
-		if sc != nil {
-			sub = sc.sub
+		if sc != nil && len(sc.subs) > 0 {
+			sub = sc.subs[0]
 		}
 		relay.mu.Unlock()
 		if sub != nil {

@@ -25,6 +25,8 @@ type LocalConfig struct {
 	PinnedVersion string          `json:"pinned_version,omitempty"`
 	AutoUpdate    *bool           `json:"auto_update,omitempty"`
 	Transport     string          `json:"transport,omitempty"`
+	PostHuman     *bool           `json:"post_human,omitempty"`
+	Clawd         *bool           `json:"clawd,omitempty"`
 	P2P           *LocalP2PConfig `json:"p2p,omitempty"`
 }
 

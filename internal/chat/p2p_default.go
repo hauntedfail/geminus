@@ -155,58 +155,111 @@ func maybeRunDefaultP2P(ctx context.Context, req request, in io.Reader, out, err
 	if targetName == "" {
 		return 0, false
 	}
-	peer, ok := cfg.ResolveP2PPeerIn(targetName, home)
-	if !ok {
+	if _, ok := cfg.ResolveP2PPeerIn(targetName, home); !ok {
 		return 0, false
 	}
 
-	p2pCfg := p2pConfig{
-		enabled:     true,
-		peerName:    targetName,
-		tier:        peer.Tier,
-		identity:    peer.Identity,
-		peerPub:     peer.PeerPub,
-		ownerKey:    peer.OwnerKey,
-		udpAddr:     peer.UDP,
-		relayURL:    peer.Relay,
-		hop1URL:     peer.Hop1,
-		hop2URL:     peer.Hop2,
-		slotIn:      peer.SlotIn,
-		slotOut:     peer.SlotOut,
-		torSOCKS5:   peer.TorSOCKS5,
-		onionAddr:   peer.Onion,
-		storeDir:    peer.StoreDir,
-		runtime:     peer.Runtime,
-		cwd:         peer.CWD,
-		model:       peer.Model,
-		effort:      peer.Effort,
-		mode:        peer.Mode,
-		timeout:     p2pDefaultTimeout,
-		turnTimeout: p2pDefaultTurnTimeout,
-	}
-	if peer.Cover != nil {
-		p2pCfg.cover = *peer.Cover
-	}
-	if req.harness != "" {
-		p2pCfg.runtime = req.harness
-	}
-	if p2pCfg.runtime == "" {
-		p2pCfg.runtime = "hermes"
-	}
-	if req.cwd != "" {
-		p2pCfg.cwd = req.cwd
-	}
-	if p2pCfg.cwd == "" {
-		p2pCfg.cwd = "."
+	saveUI := func(postHuman, clawd *bool) error {
+		cur, lerr := profile.LoadLocalConfig()
+		if lerr != nil {
+			return lerr
+		}
+		if postHuman != nil {
+			v := *postHuman
+			cur.PostHuman = &v
+		}
+		if clawd != nil {
+			v := *clawd
+			cur.Clawd = &v
+		}
+		return profile.SaveLocalConfig(cur)
 	}
 
-	// Default P2P Tier 1 keeps OTA enabled unless --no-ota is passed;
-	// Tier 2 (Tor) strictly disables OTA to preserve P-CERT Tier 2 isolation.
-	var ota p2pOTA
-	if !req.noOTA && p2pCfg.tier != 2 && p2pCfg.torSOCKS5 == "" && p2pCfg.onionAddr == "" {
-		ota = newDefaultP2POTA()
+	harnessOverride := req.harness
+	cwdOverride := req.cwd
+	for {
+		curCfg, lerr := profile.LoadLocalConfig()
+		if lerr == nil {
+			cfg = curCfg
+		}
+		peer, ok := cfg.ResolveP2PPeerIn(targetName, home)
+		if !ok {
+			fmt.Fprintf(errw, "geminus: p2p: peer %q is not configured for P2P\n", targetName)
+			return 1, true
+		}
+		knownPeers := cfg.ListP2PPeers(home)
+		sort.Strings(knownPeers)
+
+		postHuman := cfg.PostHuman != nil && *cfg.PostHuman
+		clawdOn := cfg.Clawd != nil && *cfg.Clawd
+		if req.clawd {
+			clawdOn = true
+		} else if req.noClawd {
+			clawdOn = false
+		} else if raw := strings.TrimSpace(os.Getenv(clawdEnv)); raw != "" {
+			if b, berr := parseBoolToggle(raw); berr == nil {
+				clawdOn = b
+			}
+		}
+
+		p2pCfg := p2pConfig{
+			enabled:     true,
+			peerName:    targetName,
+			tier:        peer.Tier,
+			identity:    peer.Identity,
+			peerPub:     peer.PeerPub,
+			ownerKey:    peer.OwnerKey,
+			udpAddr:     peer.UDP,
+			relayURL:    peer.Relay,
+			hop1URL:     peer.Hop1,
+			hop2URL:     peer.Hop2,
+			slotIn:      peer.SlotIn,
+			slotOut:     peer.SlotOut,
+			torSOCKS5:   peer.TorSOCKS5,
+			onionAddr:   peer.Onion,
+			storeDir:    peer.StoreDir,
+			runtime:     peer.Runtime,
+			cwd:         peer.CWD,
+			model:       peer.Model,
+			effort:      peer.Effort,
+			mode:        peer.Mode,
+			postHuman:   postHuman,
+			clawd:       clawdOn,
+			knownPeers:  knownPeers,
+			saveUI:      saveUI,
+			timeout:     p2pDefaultTimeout,
+			turnTimeout: p2pDefaultTurnTimeout,
+		}
+		if peer.Cover != nil {
+			p2pCfg.cover = *peer.Cover
+		}
+		if harnessOverride != "" {
+			p2pCfg.runtime = harnessOverride
+		}
+		if p2pCfg.runtime == "" {
+			p2pCfg.runtime = "hermes"
+		}
+		if cwdOverride != "" {
+			p2pCfg.cwd = cwdOverride
+		}
+		if p2pCfg.cwd == "" {
+			p2pCfg.cwd = "."
+		}
+
+		// Default P2P Tier 1 keeps OTA enabled unless --no-ota is passed;
+		// Tier 2 (Tor) strictly disables OTA to preserve P-CERT Tier 2 isolation.
+		var ota p2pOTA
+		if !req.noOTA && p2pCfg.tier != 2 && p2pCfg.torSOCKS5 == "" && p2pCfg.onionAddr == "" {
+			ota = newDefaultP2POTA()
+		}
+		code, nextPeer := runP2PWithConfig(ctx, p2pCfg, ota, in, out, errw)
+		if nextPeer == "" {
+			return code, true
+		}
+		targetName = nextPeer
+		harnessOverride = ""
+		cwdOverride = ""
 	}
-	return runP2PWithConfig(ctx, p2pCfg, ota, in, out, errw), true
 }
 
 // runVerifyCommand runs `geminus verify`: proves the compiled P2P stack out of

@@ -323,6 +323,8 @@ func (w *bridgeWorker) ensureStartedLocked() error {
 		"GEMINUS_P2P_LOCAL_PEER_PUB="+w.localPeerPubHex,
 		"GEMINUS_P2P_OWNER_PUB="+w.ownerPubHex,
 		"PYTHONUNBUFFERED=1",
+		"PYTHONUTF8=1",
+		"PYTHONIOENCODING=utf-8",
 	)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

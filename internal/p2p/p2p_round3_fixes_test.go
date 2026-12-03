@@ -463,7 +463,7 @@ func TestRelayInFlightByteAccountingAndDisconnectPreservation(t *testing.T) {
 	for time.Now().Before(deadline) {
 		srv2.mu.Lock()
 		sc := srv2.slots[slot2]
-		ready := sc != nil && sc.sub == nil && !sc.writerRunning && len(sc.pending) == 1
+		ready := sc != nil && len(sc.subs) == 0 && !sc.writerRunning && len(sc.pending) == 1
 		srv2.mu.Unlock()
 		if ready {
 			break
