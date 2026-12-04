@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -28,27 +27,30 @@ const (
 )
 
 type p2pConfig struct {
-	enabled     bool
-	peerName    string
-	tier        int
-	identity    string
-	peerPub     string
-	ownerKey    string
-	udpAddr     string
-	relayURL    string
-	hop1URL     string
-	hop2URL     string
-	slotIn      string
-	slotOut     string
-	torSOCKS5   string
-	onionAddr   string
-	storeDir    string
-	cover       bool
-	runtime     string
-	cwd         string
-	model       string
-	effort      string
-	mode        string
+	enabled         bool
+	peerName        string
+	tier            int
+	identity        string
+	peerPub         string
+	ownerKey        string
+	udpAddr         string
+	relayURL        string
+	hop1URL         string
+	hop2URL         string
+	slotIn          string
+	slotOut         string
+	torSOCKS5       string
+	onionAddr       string
+	transportName   string
+	transportSpec   *p2p.TransportSpec
+	transports      map[string]p2p.TransportSpec
+	storeDir        string
+	cover           bool
+	runtime         string
+	cwd             string
+	model           string
+	effort          string
+	mode            string
 	postHuman       bool
 	clawd           bool
 	knownPeers      []string
@@ -148,106 +150,19 @@ func validateP2PConfig(cfg p2pConfig) (p2pwire.TransportMode, error) {
 	if !isValidP2PMode(strings.ToLower(strings.TrimSpace(cfg.mode))) {
 		return 0, fmt.Errorf("invalid --p2p-mode %q: must be auto, read-only, accept-edits, bypass, or manual", cfg.mode)
 	}
-	var tier p2pwire.TransportMode
 	switch cfg.tier {
-	case 1:
-		tier = p2pwire.ModeP2PPrivacyTier1
-	case 2:
-		tier = p2pwire.ModeP2PPrivacyTier2
+	case 0, 1, 2:
 	default:
 		return 0, fmt.Errorf("invalid --p2p-tier %d: must be 1 or 2", cfg.tier)
 	}
-
-	hasUDP := cfg.udpAddr != ""
-	hasRelay1 := cfg.relayURL != ""
-	hasRelay2 := cfg.hop1URL != "" || cfg.hop2URL != ""
-	hasTor := cfg.torSOCKS5 != "" || cfg.onionAddr != ""
-	if hasRelay2 && (cfg.hop1URL == "" || cfg.hop2URL == "") {
-		return 0, errors.New("--p2p-hop1 and --p2p-hop2 must both be set for 2-hop relay")
-	}
-	if hasTor && (cfg.torSOCKS5 == "" || cfg.onionAddr == "") {
-		return 0, errors.New("--p2p-tor-socks5 and --p2p-onion must both be set for Tier 2 Tor mode")
-	}
-
-	bearers := 0
-	for _, set := range []bool{hasUDP, hasRelay1, hasRelay2, hasTor} {
-		if set {
-			bearers++
-		}
-	}
-	if bearers == 0 {
-		return 0, errors.New("specify --p2p-udp, --p2p-relay, --p2p-hop1/--p2p-hop2, or --p2p-tor-socks5/--p2p-onion")
-	}
-	if bearers > 1 {
-		return 0, errors.New("specify only one P2P bearer")
-	}
-	if tier == p2pwire.ModeP2PPrivacyTier2 {
-		if hasUDP {
-			return 0, errors.New("--p2p-tier 2 forbids --p2p-udp (direct UDP exposes peer IP; use --p2p-tor-socks5 and --p2p-onion)")
-		}
-		if hasRelay1 || hasRelay2 {
-			return 0, errors.New("--p2p-tier 2 forbids direct relays (use --p2p-tor-socks5 and --p2p-onion)")
-		}
-	} else if hasTor {
-		tier = p2pwire.ModeP2PPrivacyTier2
-	}
-	if hasTor {
-		if err := p2p.ValidateOnionTarget(cfg.onionAddr); err != nil {
-			return 0, fmt.Errorf("invalid --p2p-onion: %w", err)
-		}
+	_, tier, err := resolveP2PConfigSpec(cfg)
+	if err != nil {
+		return 0, err
 	}
 	if cfg.identity == "" || cfg.peerPub == "" || cfg.ownerKey == "" {
 		return 0, errors.New("--p2p-identity, --p2p-peer-pub, and --p2p-owner-key are required")
 	}
 	return tier, nil
-}
-
-func dialP2PBearer(
-	ctx context.Context,
-	cfg p2pConfig,
-	localID *p2pcrypto.PeerIdentity,
-	peerPub p2pcrypto.PeerPublic,
-) (p2p.FrameConn, error) {
-	switch {
-	case cfg.udpAddr != "":
-		intro, err := p2pcrypto.PairStaticIntroSecret(localID, peerPub)
-		if err != nil {
-			return nil, err
-		}
-		bindAddr := ":0"
-		if host, _, splitErr := net.SplitHostPort(cfg.udpAddr); splitErr == nil && p2p.IsLoopbackHost(host) {
-			if host == "::1" {
-				bindAddr = "[::1]:0"
-			} else {
-				bindAddr = "127.0.0.1:0"
-			}
-		}
-		return p2p.NewUDPPeerEndpoint(bindAddr, cfg.udpAddr, "peer", intro)
-	case cfg.hop1URL != "" && cfg.hop2URL != "":
-		slotIn, err := p2p.ParseSlotHex(cfg.slotIn)
-		if err != nil {
-			return nil, err
-		}
-		slotOut, err := p2p.ParseSlotHex(cfg.slotOut)
-		if err != nil {
-			return nil, err
-		}
-		return p2p.DialRelay2HopContext(ctx, cfg.hop1URL, cfg.hop2URL, nil, slotOut, slotIn)
-	case cfg.relayURL != "":
-		slotIn, err := p2p.ParseSlotHex(cfg.slotIn)
-		if err != nil {
-			return nil, err
-		}
-		slotOut, err := p2p.ParseSlotHex(cfg.slotOut)
-		if err != nil {
-			return nil, err
-		}
-		return p2p.DialRelay1HopContext(ctx, cfg.relayURL, nil, slotOut, slotIn)
-	case cfg.torSOCKS5 != "" && cfg.onionAddr != "":
-		return p2p.DialSOCKS5(ctx, cfg.torSOCKS5, cfg.onionAddr)
-	default:
-		return nil, errors.New("no P2P bearer configured")
-	}
 }
 
 func randomP2PHex(nBytes int) string {
@@ -377,6 +292,7 @@ func runP2PLoop(
 
 	var otaTicker *time.Ticker
 	var otaTick <-chan time.Time
+	disableP2POTA(tier, &ota, &otaTicker, &otaTick)
 	lastNotified := ""
 	if ota != nil {
 		if newer, auto := ota.CheckNewer(ctx); newer != "" {
@@ -477,8 +393,8 @@ func runP2PLoop(
 				bearerKind = cur.Bearer.Kind()
 			}
 			fmt.Fprintf(out,
-				"p2p status: mode=%s bearer=%s peer=%s session=%s runtime=%s %s cwd=%s turn_timeout=%s turns=%d reconnects=%d cover=%t store=%s honcho=disabled ota=%s\n",
-				tierLabel, bearerKind, peerShort, sessionID, cfg.runtime, formatP2PTuningSummary(cfg), cfg.cwd, turnTimeout, turns, conn.ReconnectCount(), cfg.cover, storeState, otaState,
+				"p2p status: mode=%s transport=%s bearer=%s peer=%s session=%s runtime=%s %s cwd=%s turn_timeout=%s turns=%d reconnects=%d cover=%t store=%s honcho=disabled ota=%s\n",
+				tierLabel, p2pTransportName(cfg), bearerKind, peerShort, sessionID, cfg.runtime, formatP2PTuningSummary(cfg), cfg.cwd, turnTimeout, turns, conn.ReconnectCount(), cfg.cover, storeState, otaState,
 			)
 			continue
 		case line == "/update" || strings.HasPrefix(line, "/update "):
@@ -498,7 +414,25 @@ func runP2PLoop(
 			}
 			continue
 		case line == "/help":
-			fmt.Fprintln(out, "p2p commands: /persona [NAME], /proof, /status, /reconnect, /runtime [name], /model [name|reset], /effort [level|reset], /mode [auto|read-only|accept-edits|bypass|manual], /cwd [path], /update [status|channel|pin|unpin|versions|auto], /new [session-id], /quit, /help")
+			fmt.Fprintln(out, "p2p commands: /persona [NAME], /transport [name], /reconnect, /proof, /status, /runtime [name], /model [name|reset], /effort [level|reset], /mode [auto|read-only|accept-edits|bypass|manual], /cwd [path], /update [status|channel|pin|unpin|versions|auto], /new [session-id], /quit, /help")
+			continue
+		case line == "/transport" || strings.HasPrefix(line, "/transport "):
+			arg := strings.TrimSpace(strings.TrimPrefix(line, "/transport"))
+			if arg == "" {
+				names := sortedTransportNames(cfg.transports)
+				fmt.Fprintf(out, "p2p transport: active=%s (%s) available=[%s]\n", p2pTransportName(cfg), conn.Endpoint().Bearer.Kind(), strings.Join(names, ", "))
+				continue
+			}
+			newEP, serr := switchP2PSessionTransport(ctx, conn, &cfg, arg, &ota, &otaTicker, &otaTick, nil)
+			if serr != nil {
+				fmt.Fprintf(errw, "geminus: p2p: transport switch failed: %v\n", serr)
+				continue
+			}
+			ep = newEP
+			tier = conn.Tier()
+			tierLabel = p2pTierLabel(tier)
+			fmt.Fprintf(out, "p2p transport switched: %s (%s · %s · session %s preserved)\n", cfg.transportName, tierLabel, ep.Bearer.Kind(), sessionID)
+			fmt.Fprintln(out, ep.SecurityProof(ownerPub).FormatBanner())
 			continue
 		case line == "/new" || strings.HasPrefix(line, "/new "):
 			arg := strings.TrimSpace(strings.TrimPrefix(line, "/new"))

@@ -24,6 +24,7 @@ type request struct {
 	release      string
 	releaseOut   string
 	legacyHoncho bool
+	transport    string
 	noOTA        bool
 	clawd        bool
 	noClawd      bool
@@ -109,6 +110,13 @@ func parseArgs(args []string) request {
 			}
 		case arg == "--legacy-honcho" || arg == "--honcho":
 			r.legacyHoncho = true
+		case arg == "--transport" || arg == "-T":
+			v := strings.ToLower(strings.TrimSpace(value()))
+			if v == "honcho" || v == "legacy-honcho" {
+				r.legacyHoncho = true
+			} else {
+				r.transport = v
+			}
 		case arg == "--no-ota":
 			r.noOTA = true
 		case arg == "--harness" || arg == "-H":

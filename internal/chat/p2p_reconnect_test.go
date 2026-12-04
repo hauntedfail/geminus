@@ -337,23 +337,116 @@ func TestP2PConnectorTurnTimeoutKeepsConnectionAlive(t *testing.T) {
 	}
 }
 
+func TestP2PConnectorSwitchReconnectUsesNewRouteAndSession(t *testing.T) {
+	for _, tor := range []bool{false, true} {
+		name := "tier1"
+		if tor {
+			name = "tier2"
+		}
+		t.Run(name, func(t *testing.T) {
+			_, clientID, peerID, ownerPub, _, _, ownerKeyPath := setupP2PTestKeys(t)
+			ownerPriv, err := p2p.LoadOwnerPrivateKey(ownerKeyPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			old, oldAccepts := startChatStreamPeer(t, ctx, peerID, clientID, ownerPub, false)
+			next, newAccepts := startChatStreamPeer(t, ctx, peerID, clientID, ownerPub, tor)
+			cfg := p2pConfig{tier: 1, timeout: time.Second, cover: true, transportName: "old", transportSpec: &old,
+				transports: map[string]p2p.TransportSpec{"old": old, "next": next}}
+			fc, err := dialP2PBearer(ctx, cfg, clientID, peerID.Public())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ep, err := p2p.DialSession(ctx, fc, clientID, peerID.Public(), p2pwire.ModeP2PPrivacyTier1, nil)
+			if err != nil {
+				_ = fc.Close()
+				t.Fatal(err)
+			}
+			conn := newP2PConnector(ctx, cfg, clientID, peerID.Public(), p2pwire.ModeP2PPrivacyTier1, nil, ep)
+			defer conn.Close()
+			send := func(nonce string) {
+				t.Helper()
+				got, err := conn.SendTurn(ctx, ownerPriv, p2pwire.PromptEnvelope{
+					SessionID: "preserved", TurnNonce: nonce, Payload: nonce, Runtime: "hermes", CWD: ".", Timestamp: time.Now().Unix(),
+				}, nil, nil, nil)
+				if err != nil || got != "preserved:"+nonce {
+					t.Fatalf("turn %s = %q, %v", nonce, got, err)
+				}
+			}
+			send("before-switch")
+			if _, err := conn.SwitchTransport(ctx, cfg, "missing"); err == nil {
+				t.Fatal("missing route accepted")
+			}
+			if conn.Endpoint() != ep || conn.Config().transportName != "old" || p2p.IsBearerClosed(fc) {
+				t.Fatal("failed switch replaced or closed old endpoint")
+			}
+			// Read accessors concurrently with switch/reconnect under the race detector.
+			readCtx, stopReads := context.WithCancel(ctx)
+			var readers sync.WaitGroup
+			readers.Add(1)
+			go func() {
+				defer readers.Done()
+				for readCtx.Err() == nil {
+					_ = conn.Config()
+					_ = conn.Tier()
+					_ = conn.Endpoint()
+					_ = conn.ReconnectCount()
+				}
+			}()
+			defer func() { stopReads(); readers.Wait() }()
+			newEP, err := conn.SwitchTransport(ctx, cfg, "next")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !p2p.IsBearerClosed(fc) || newEP == ep || conn.Endpoint() != newEP {
+				t.Fatal("old endpoint not closed or new endpoint not published")
+			}
+			send("after-switch")
+			// Force the idle-drop path, then explicitly reconnect too.
+			_ = newEP.Bearer.Close()
+			send("after-auto-reconnect")
+			if _, err := conn.Reconnect(ctx); err != nil {
+				t.Fatal(err)
+			}
+			send("after-manual-reconnect")
+			if oldAccepts.Load() != 1 || newAccepts.Load() != 3 || conn.ReconnectCount() != 2 {
+				t.Fatalf("wrong route dialed: old=%d new=%d reconnects=%d", oldAccepts.Load(), newAccepts.Load(), conn.ReconnectCount())
+			}
+			wantTier := p2pwire.ModeP2PPrivacyTier1
+			if tor {
+				wantTier = p2pwire.ModeP2PPrivacyTier2
+			}
+			if conn.Tier() != wantTier || conn.Config().transportName != "next" || conn.Config().transportSpec.Addr != next.Addr {
+				t.Fatal("connector retained stale config or tier")
+			}
+			conn.mu.Lock()
+			coverActive := conn.coverCancel != nil
+			conn.mu.Unlock()
+			if !coverActive {
+				t.Fatal("cover loop not restarted")
+			}
+		})
+	}
+}
+
 func TestP2PReconnectZeroHonchoOrOTAImports(t *testing.T) {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "p2p_reconnect.go", nil, parser.ImportsOnly)
-	if err != nil {
-		t.Fatalf("parse p2p_reconnect.go: %v", err)
-	}
-	forbidden := []string{
-		"internal/honcho",
-		"internal/updates",
-		"internal/profile",
-		"net/http",
-	}
-	for _, imp := range f.Imports {
-		path := strings.Trim(imp.Path.Value, `"`)
-		for _, bad := range forbidden {
-			if strings.Contains(path, bad) {
-				t.Fatalf("IF-5/IF-9 violation: p2p_reconnect.go imports forbidden package %q", path)
+	for _, file := range []string{"p2p_reconnect.go", "p2p_session.go", "p2p_transport.go"} {
+		f, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse %s: %v", file, err)
+		}
+		forbidden := []string{"internal/honcho", "internal/updates", "net/http"}
+		if file != "p2p_transport.go" {
+			forbidden = append(forbidden, "internal/profile")
+		}
+		for _, imp := range f.Imports {
+			path := strings.Trim(imp.Path.Value, `"`)
+			for _, bad := range forbidden {
+				if strings.Contains(path, bad) {
+					t.Fatalf("IF-5/IF-9 violation: %s imports forbidden package %q", file, path)
+				}
 			}
 		}
 	}

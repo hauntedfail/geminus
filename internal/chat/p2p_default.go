@@ -179,7 +179,12 @@ func runDefaultP2PSession(
 		}
 	}
 
-	isTier2 := peer.Tier == 2 || peer.TorSOCKS5 != "" || peer.Onion != ""
+	activeTransport, activeSpec, allTransports, terr := resolvePeerTransports(peer, req.transport)
+	if terr != nil {
+		fmt.Fprintf(errw, "geminus: p2p: %v\n", terr)
+		return 1, ""
+	}
+	isTier2 := peer.Tier == 2 || peer.TorSOCKS5 != "" || peer.Onion != "" || (activeSpec != nil && (activeSpec.Tier == 2 || activeSpec.NormalizedDriver() == "tor"))
 	var listPeersFn func(context.Context) []peerEntry
 	if !isTier2 {
 		listPeersFn = func(lctx context.Context) []peerEntry {
@@ -207,6 +212,9 @@ func runDefaultP2PSession(
 		slotOut:         peer.SlotOut,
 		torSOCKS5:       peer.TorSOCKS5,
 		onionAddr:       peer.Onion,
+		transportName:   activeTransport,
+		transportSpec:   activeSpec,
+		transports:      allTransports,
 		storeDir:        peer.StoreDir,
 		runtime:         peer.Runtime,
 		cwd:             peer.CWD,

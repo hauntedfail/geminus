@@ -22,18 +22,22 @@ import (
 )
 
 const (
-	wsGUID        = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	wsOpBinary    = 0x2
-	wsOpClose     = 0x8
-	wsOpPing      = 0x9
-	wsOpPong      = 0xA
-	wsMaxPayload  = 2 << 20 // 2 MiB
-	wsDialTimeout = 10 * time.Second
+	wsGUID              = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	wsOpCont            = 0x0
+	wsOpText            = 0x1
+	wsOpBinary          = 0x2
+	wsOpClose           = 0x8
+	wsOpPing            = 0x9
+	wsOpPong            = 0xA
+	wsMaxControlPayload = 125
+	wsMaxPayload        = 2 << 20 // 2 MiB
+	wsDialTimeout       = 10 * time.Second
 )
 
 var (
-	ErrWSProtocol  = errors.New("p2p: websocket framing error")
-	wsSetupTimeout = wsDialTimeout
+	ErrWSProtocol         = errors.New("p2p: websocket framing error")
+	wsSetupTimeout        = wsDialTimeout
+	wsControlWriteTimeout = 5 * time.Second
 )
 
 type wsConn struct {
@@ -44,6 +48,7 @@ type wsConn struct {
 	client       bool
 	lastActivity atomic.Int64
 	readTimeout  atomic.Int64
+	closeSent    atomic.Bool
 }
 
 func newWSConn(conn net.Conn, br *bufio.Reader, client bool) *wsConn {
@@ -289,11 +294,22 @@ func (c *wsConn) WriteBinaryContext(ctx context.Context, payload []byte) error {
 	return c.writeFrameContext(ctx, wsOpBinary, payload)
 }
 
+func (c *wsConn) WriteText(payload []byte) error {
+	return c.writeFrameContext(context.Background(), wsOpText, payload)
+}
+
+func (c *wsConn) WriteTextContext(ctx context.Context, payload []byte) error {
+	return c.writeFrameContext(ctx, wsOpText, payload)
+}
+
 func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
 	return c.writeFrameContext(context.Background(), opcode, payload)
 }
 
 func (c *wsConn) writeFrameContext(ctx context.Context, opcode byte, payload []byte) error {
+	if opcode&0x08 != 0 && len(payload) > wsMaxControlPayload {
+		return ErrWSProtocol
+	}
 	if len(payload) > wsMaxPayload {
 		return ErrOversizedFrame
 	}
@@ -302,6 +318,9 @@ func (c *wsConn) writeFrameContext(ctx context.Context, opcode byte, payload []b
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if opcode == wsOpClose && !c.closeSent.CompareAndSwap(false, true) {
+		return nil
 	}
 
 	var cancelled atomic.Bool
@@ -459,9 +478,7 @@ func (c *wsConn) ReadBinary() ([]byte, error) {
 		case wsOpBinary:
 			return data, nil
 		case wsOpPing:
-			pongCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = c.writeFrameContext(pongCtx, wsOpPong, data)
-			cancel()
+			_ = c.writeControlFrame(wsOpPong, data)
 		case wsOpPong:
 			continue
 		case wsOpClose:
@@ -473,5 +490,6 @@ func (c *wsConn) ReadBinary() ([]byte, error) {
 }
 
 func (c *wsConn) Close() error {
+	c.closeSent.Store(true)
 	return c.conn.Close()
 }

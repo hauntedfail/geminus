@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,9 +30,17 @@ const (
 
 // msg1ReplayGuard tracks recent SHA-256 digests of accepted Noise_IK msg1
 // handshakes in a bounded FIFO ring so a replayed msg1 can never reset an
-// active session on a shared relay or UDP bearer.
+// active session on a shared relay or UDP bearer. For stale-frame-tolerant
+// shared bearers it also caches the original msg2 bytes per active bearer so
+// retransmitted msg1 recovers a lost msg2 without creating a second session.
+type msg1ReplayEntry struct {
+	bearer FrameConn
+	msg2   []byte
+}
+
 type msg1ReplayGuard struct {
-	seen  map[[32]byte]struct{}
+	mu    sync.Mutex
+	seen  map[[32]byte]msg1ReplayEntry
 	order [][32]byte
 	cap   int
 }
@@ -43,7 +50,7 @@ func newMsg1ReplayGuard(capacity int) *msg1ReplayGuard {
 		capacity = msg1ReplayCapacity
 	}
 	return &msg1ReplayGuard{
-		seen:  make(map[[32]byte]struct{}, capacity),
+		seen:  make(map[[32]byte]msg1ReplayEntry, capacity),
 		order: make([][32]byte, 0, capacity),
 		cap:   capacity,
 	}
@@ -53,18 +60,28 @@ func (g *msg1ReplayGuard) Seen(msg1 []byte) bool {
 	if g == nil {
 		return false
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	sum := sha256.Sum256(msg1)
 	_, ok := g.seen[sum]
 	return ok
 }
 
 func (g *msg1ReplayGuard) Record(msg1 []byte) {
+	g.RecordIfNew(msg1)
+}
+
+// RecordIfNew atomically admits an authenticated msg1 across all listeners.
+// Call before sending msg2 or mutating any datagram session routing state.
+func (g *msg1ReplayGuard) RecordIfNew(msg1 []byte) bool {
 	if g == nil {
-		return
+		return true
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	sum := sha256.Sum256(msg1)
 	if _, exists := g.seen[sum]; exists {
-		return
+		return false
 	}
 	if len(g.order) >= g.cap {
 		oldest := g.order[0]
@@ -72,8 +89,62 @@ func (g *msg1ReplayGuard) Record(msg1 []byte) {
 		copy(g.order, g.order[1:])
 		g.order = g.order[:len(g.order)-1]
 	}
-	g.seen[sum] = struct{}{}
+	g.seen[sum] = msg1ReplayEntry{}
 	g.order = append(g.order, sum)
+	return true
+}
+
+// CacheReply associates the generated msg2 reply with an already-recorded msg1
+// digest for bearer without expanding the replay ring or admitting new digests.
+func (g *msg1ReplayGuard) CacheReply(msg1 []byte, bearer FrameConn, msg2 []byte) {
+	if g == nil || bearer == nil || len(msg2) == 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	sum := sha256.Sum256(msg1)
+	if _, exists := g.seen[sum]; !exists {
+		return
+	}
+	cp := make([]byte, len(msg2))
+	copy(cp, msg2)
+	g.seen[sum] = msg1ReplayEntry{bearer: bearer, msg2: cp}
+}
+
+// LookupReply reports whether msg1 was already recorded and returns a copy of
+// any cached msg2 reply belonging to bearer.
+func (g *msg1ReplayGuard) LookupReply(msg1 []byte, bearer FrameConn) (seen bool, msg2 []byte) {
+	if g == nil {
+		return false, nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	sum := sha256.Sum256(msg1)
+	entry, ok := g.seen[sum]
+	if !ok {
+		return false, nil
+	}
+	if bearer != nil && entry.bearer == bearer && len(entry.msg2) > 0 {
+		cp := make([]byte, len(entry.msg2))
+		copy(cp, entry.msg2)
+		return true, cp
+	}
+	return true, nil
+}
+
+// ClearBearerReplies detaches cached msg2 payloads tied to a closed bearer
+// while preserving recorded msg1 digests for replay protection.
+func (g *msg1ReplayGuard) ClearBearerReplies(bearer FrameConn) {
+	if g == nil || bearer == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for sum, entry := range g.seen {
+		if entry.bearer == bearer {
+			g.seen[sum] = msg1ReplayEntry{}
+		}
+	}
 }
 
 type managedSession struct {
@@ -130,12 +201,14 @@ func serveSharedBearerSessionsInteractive(
 	replay *msg1ReplayGuard,
 	handler InteractiveTurnHandler,
 ) error {
-	udp, isUDP := bearer.(*UDPPeerEndpoint)
-	if isUDP {
-		udp.ResetHandshakeTags()
+	dg, isDG := bearer.(DatagramSessionBearer)
+	singleSession := isDG && dg.SingleActiveSession()
+	if isDG {
+		dg.ResetHandshakeTags()
 	}
 	loopCtx, loopCancel := context.WithCancel(ctx)
 	defer loopCancel()
+	defer replay.ClearBearerReplies(bearer)
 	sessCtx, sessCancel := context.WithCancel(loopCtx)
 	var workers sync.WaitGroup
 	var sessions []*managedSession
@@ -228,10 +301,10 @@ func serveSharedBearerSessionsInteractive(
 		default:
 		}
 		var raw []byte
-		var udpSrc *net.UDPAddr
+		var peerSrc any
 		var err error
-		if isUDP {
-			raw, udpSrc, err = udp.recvFrameWithAddr(loopCtx)
+		if isDG {
+			raw, peerSrc, err = dg.RecvFrameWithSource(loopCtx)
 		} else {
 			raw, err = bearer.RecvFrame(loopCtx)
 		}
@@ -259,8 +332,8 @@ func serveSharedBearerSessionsInteractive(
 					copy(sessions[i:], sessions[i+1:])
 					sessions[len(sessions)-1] = ms
 				}
-				if isUDP {
-					udp.commitRemoteAddr(udpSrc)
+				if isDG {
+					dg.CommitSource(peerSrc)
 				}
 				if dec.Kind != p2pcrypto.FrameKindCover {
 					targetCh := ms.queue
@@ -286,10 +359,20 @@ func serveSharedBearerSessionsInteractive(
 
 		// Incoming frame did not match any active session: try authenticating
 		// it as a fresh, non-replayed, allowlist-authenticated Noise_IK msg1.
-		if replay.Seen(raw) {
+		if seen, cachedMsg2 := replay.LookupReply(raw, bearer); seen {
+			if len(cachedMsg2) > 0 && bearerToleratesStaleFrames(bearer) && !isDG {
+				if sendErr := bearer.SendFrame(loopCtx, cachedMsg2); sendErr != nil {
+					if ctx.Err() != nil {
+						return nil
+					}
+					if errors.Is(sendErr, p2pwire.ErrFailClosed) || errors.Is(sendErr, ErrClosed) {
+						return sendErr
+					}
+				}
+			}
 			continue
 		}
-		newEp, hsErr := acceptSessionFromMsg1(ctx, bearer, localID, allowedPeers, tier, store, raw, udpSrc)
+		newEp, hsErr := acceptSessionFromMsg1Guarded(loopCtx, bearer, localID, allowedPeers, tier, store, raw, peerSrc, replay)
 		if hsErr != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -300,8 +383,7 @@ func serveSharedBearerSessionsInteractive(
 			// Invalid, tampered, or unauthorized frame: discard silently and preserve live sessions.
 			continue
 		}
-		replay.Record(raw)
-		if isUDP {
+		if singleSession {
 			// Direct UDP binds one active session BTP tag stream per socket.
 			for _, old := range sessions {
 				old.cancel()

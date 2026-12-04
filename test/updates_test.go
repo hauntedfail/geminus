@@ -50,6 +50,11 @@ func tagged(t *testing.T, version string) string {
 	if err := os.WriteFile(filepath.Join(repo, "go.mod"), mod, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if sum, err := os.ReadFile(filepath.Join("..", "go.sum")); err == nil {
+		if err := os.WriteFile(filepath.Join(repo, "go.sum"), sum, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, args := range [][]string{
 		{"init", "-q"}, {"add", "-A"}, {"commit", "-q", "-m", "the source of " + version}, {"tag", "v" + version},
 	} {

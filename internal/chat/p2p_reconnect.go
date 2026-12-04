@@ -35,6 +35,7 @@ type p2pConnector struct {
 	tier    p2pwire.TransportMode
 	store   *p2pwire.LocalStore
 
+	opMu        sync.Mutex // Serializes reconnects and transport switches.
 	mu          sync.Mutex
 	ep          *p2p.Endpoint
 	reconnects  int
@@ -52,6 +53,9 @@ func newP2PConnector(
 	store *p2pwire.LocalStore,
 	initial *p2p.Endpoint,
 ) *p2pConnector {
+	if tier == p2pwire.ModeP2PPrivacyTier2 {
+		cfg.tier = 2
+	}
 	c := &p2pConnector{
 		runCtx:  runCtx,
 		cfg:     cfg,
@@ -110,6 +114,50 @@ func (c *p2pConnector) Endpoint() *p2p.Endpoint {
 	return c.ep
 }
 
+func (c *p2pConnector) Config() p2pConfig {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cfg
+}
+
+func (c *p2pConnector) Tier() p2pwire.TransportMode {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.tier
+}
+
+// SwitchTransport commits the endpoint, reconnect route and tier together.
+// Session IDs belong to prompt envelopes and are never regenerated here.
+func (c *p2pConnector) SwitchTransport(ctx context.Context, cfg p2pConfig, name string) (*p2p.Endpoint, error) {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("%w: %w", p2pwire.ErrFailClosed, p2p.ErrClosed)
+	}
+	tier := c.tier
+	c.mu.Unlock()
+	newEP, newTier, err := switchP2PTransport(ctx, tier, &cfg, name, c.localID, c.peerPub, c.store)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		_ = newEP.Bearer.Close()
+		return nil, fmt.Errorf("%w: %w", p2pwire.ErrFailClosed, p2p.ErrClosed)
+	}
+	c.stopCoverLocked()
+	oldEP := c.ep
+	c.ep, c.cfg, c.tier = newEP, cfg, newTier
+	if oldEP != nil && oldEP.Bearer != nil {
+		_ = oldEP.Bearer.Close()
+	}
+	c.startCoverLocked(newEP)
+	return newEP, nil
+}
+
 func (c *p2pConnector) ReconnectCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -144,6 +192,8 @@ func (c *p2pConnector) Close() {
 // Reconnect dials a fresh bearer for the exact configured P2P tier and performs
 // a new Hybrid PQ Noise_IK handshake with bounded jittered exponential backoff.
 func (c *p2pConnector) Reconnect(ctx context.Context) (*p2p.Endpoint, error) {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	if ctx == nil {
 		ctx = c.runCtx
 	}
@@ -270,7 +320,7 @@ func (c *p2pConnector) SendTurn(
 	// prompt, but restore the bearer immediately so the next turn works.
 	if ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) &&
 		(errors.Is(err, p2p.ErrClosed) || errors.Is(err, p2pwire.ErrFailClosed) || p2p.IsBearerClosed(ep.Bearer)) {
-		recTimeout := c.cfg.timeout
+		recTimeout := c.Config().timeout
 		if recTimeout <= 0 || recTimeout > 10*time.Second {
 			recTimeout = 10 * time.Second
 		}

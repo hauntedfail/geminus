@@ -166,7 +166,13 @@ func runP2PLive(
 		return 0, "", false
 	}
 	defer stop()
+	return runP2PLiveLoop(runCtx, conn, ownerPriv, cfg, tier, store, ota, lv, pr, lines)
+}
 
+func runP2PLiveLoop(runCtx context.Context, conn *p2pConnector, ownerPriv ed25519.PrivateKey,
+	cfg p2pConfig, tier p2pwire.TransportMode, store *p2pwire.LocalStore, ota p2pOTA,
+	lv *live, pr *Printer, lines <-chan string,
+) (int, string, bool) {
 	ep := conn.Endpoint()
 	fp := ep.RemotePub.Fingerprint()
 	peerShort := hex.EncodeToString(fp[:8])
@@ -248,7 +254,7 @@ func runP2PLive(
 	}
 
 	echoUserLine := func(text string) {
-		isCmd := isGeminusCommand(text)
+		isCmd := isGeminusCommand(text) || text == "/reconnect" || text == "/transport" || text == "/transports" || strings.HasPrefix(text, "/transport ") || strings.HasPrefix(text, "/transports ")
 		if !isCmd {
 			prompt := text
 			if strings.HasPrefix(prompt, "//") {
@@ -355,25 +361,12 @@ func runP2PLive(
 
 	var otaTicker *time.Ticker
 	var otaTick <-chan time.Time
+	disableP2POTA(tier, &ota, &otaTicker, &otaTick)
 	otaCh := make(chan string, 1)
+	var otaChecks p2pOTAChecks
+	defer otaChecks.Stop()
 	if ota != nil {
-		go func() {
-			if newer, auto := ota.CheckNewer(runCtx); newer != "" {
-				if auto {
-					if _, installed, err := ota.RunCommand(runCtx, ""); err == nil && installed {
-						select {
-						case otaCh <- "auto:" + newer:
-						default:
-						}
-						return
-					}
-				}
-				select {
-				case otaCh <- newer:
-				default:
-				}
-			}
-		}()
+		otaChecks.Start(runCtx, ota, otaCh)
 		otaTicker = time.NewTicker(updateCheckEvery)
 		defer otaTicker.Stop()
 		otaTick = otaTicker.C
@@ -390,6 +383,9 @@ func runP2PLive(
 			return 0, "", true
 
 		case v := <-otaCh:
+			if ota == nil {
+				continue
+			}
 			if strings.HasPrefix(v, "auto:") {
 				ver := strings.TrimPrefix(v, "auto:")
 				newerVer = ver
@@ -402,25 +398,7 @@ func runP2PLive(
 			syncView()
 
 		case <-otaTick:
-			if ota != nil {
-				go func() {
-					if newer, auto := ota.CheckNewer(runCtx); newer != "" {
-						if auto {
-							if _, installed, err := ota.RunCommand(runCtx, ""); err == nil && installed {
-								select {
-								case otaCh <- "auto:" + newer:
-								default:
-								}
-								return
-							}
-						}
-						select {
-						case otaCh <- newer:
-						default:
-						}
-					}
-				}()
-			}
+			otaChecks.Start(runCtx, ota, otaCh)
 
 		case ev := <-turnEvents:
 			if ev.turnID != activeTurn {
@@ -510,7 +488,11 @@ func runP2PLive(
 			}
 			echoUserLine(line)
 
-			switchPeer, handled := handleP2PLiveCommand(
+			if activeTurn != 0 && (line == "/reconnect" || strings.HasPrefix(line, "/reconnect ")) {
+				pr.line(pr.fail("✗ finish or cancel the active turn before reconnecting"))
+				continue
+			}
+			switchPeer, switchTransport, handled := handleP2PLiveCommand(
 				runCtx, lv, pr, conn, ownerPub, &cfg, tierLabel, peerShort,
 				&sessionID, store, ota, turnTimeout, turns, line,
 			)
@@ -519,6 +501,29 @@ func runP2PLive(
 					activeCancel()
 				}
 				return 0, switchPeer, true
+			}
+			if switchTransport != "" {
+				if activeTurn != 0 {
+					pr.line(pr.fail("✗ finish or cancel the active turn before switching transport"))
+					syncView()
+					continue
+				}
+				newEP, serr := switchP2PSessionTransport(runCtx, conn, &cfg, switchTransport, &ota, &otaTicker, &otaTick, &otaChecks)
+				if serr != nil {
+					pr.line(pr.fail("✗ transport switch failed: " + sanitize(serr.Error())))
+					syncView()
+					continue
+				}
+				ep = newEP
+				tier = conn.Tier()
+				if ota == nil {
+					newerVer = ""
+				}
+				tierLabel = p2pTierLabel(tier)
+				pr.line(pr.accent("◆ ") + fmt.Sprintf("transport switched -> %s (%s · %s · session %s preserved)", cfg.transportName, tierLabel, ep.Bearer.Kind(), sessionID))
+				pr.line(ep.SecurityProof(ownerPub).FormatBanner())
+				syncView()
+				continue
 			}
 			if handled {
 				syncView()

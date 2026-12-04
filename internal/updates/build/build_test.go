@@ -320,3 +320,129 @@ func TestAStoppedBuildSaysWhatWasRunning(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+func TestHasExternalRequiresDetectsDeps(t *testing.T) {
+	dir := t.TempDir()
+	zeroMod := filepath.Join(dir, "zero.mod")
+	if err := os.WriteFile(zeroMod, []byte("module example.com/zero\n\ngo 1.25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := hasExternalRequires(zeroMod); err != nil || has {
+		t.Fatalf("zero.mod: has=%v err=%v", has, err)
+	}
+	depMod := filepath.Join(dir, "dep.mod")
+	if err := os.WriteFile(depMod, []byte("module example.com/dep\n\ngo 1.25\n\nrequire (\n\ttailscale.com v1.0.0\n)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := hasExternalRequires(depMod); err != nil || !has {
+		t.Fatalf("dep.mod: has=%v err=%v", has, err)
+	}
+}
+
+func TestRemoveWorkTreeSkipsSymlinksAndRemovesReadOnlyGoCache(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits and unprivileged symlinks differ on Windows")
+	}
+
+	extRoot := t.TempDir()
+	extFile := filepath.Join(extRoot, "external-ro.txt")
+	if err := os.WriteFile(extFile, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(extFile, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(extFile, 0o600) })
+
+	extDir := filepath.Join(extRoot, "external-dir")
+	if err := os.Mkdir(extDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(extDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extDirInner := filepath.Join(extDir, "inner.txt")
+	if err := os.WriteFile(extDirInner, []byte("inner"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(extDirInner, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(extDir, 0o700)
+		_ = os.Chmod(extDirInner, 0o600)
+	})
+
+	extRODir := filepath.Join(extRoot, "external-ro-dir")
+	if err := os.Mkdir(extRODir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(extRODir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(extRODir, 0o700) })
+
+	work := filepath.Join(t.TempDir(), "work")
+	roPkgDir := filepath.Join(work, "modcache", "example.com", "mod@v1.0.0")
+	if err := os.MkdirAll(roPkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	roCacheFile := filepath.Join(roPkgDir, "mod.go")
+	if err := os.WriteFile(roCacheFile, []byte("package mod\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extFile, filepath.Join(work, "link-to-ext-file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extDir, filepath.Join(work, "link-to-ext-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extRODir, filepath.Join(work, "link-to-ext-ro-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extFile, filepath.Join(roPkgDir, "nested-link-to-ext-file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(extRoot, "nonexistent"), filepath.Join(work, "dangling-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Go module cache read-only permissions (0o444 files inside 0o555 dirs).
+	if err := os.Chmod(roCacheFile, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roPkgDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(roPkgDir), 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := removeWorkTree(work); err != nil {
+		t.Fatalf("removeWorkTree: %v", err)
+	}
+	if _, err := os.Stat(work); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("work tree still exists after removeWorkTree: err=%v", err)
+	}
+
+	if info, err := os.Stat(extFile); err != nil {
+		t.Fatalf("external file missing: %v", err)
+	} else if got := info.Mode().Perm(); got != 0o444 {
+		t.Fatalf("external file permissions changed: got %04o, want 0444", got)
+	}
+	if info, err := os.Stat(extDir); err != nil {
+		t.Fatalf("external dir missing: %v", err)
+	} else if got := info.Mode().Perm(); got != 0o755 {
+		t.Fatalf("external dir permissions changed: got %04o, want 0755", got)
+	}
+	if info, err := os.Stat(extDirInner); err != nil {
+		t.Fatalf("external dir inner file missing: %v", err)
+	} else if got := info.Mode().Perm(); got != 0o444 {
+		t.Fatalf("external dir inner file permissions changed: got %04o, want 0444", got)
+	}
+	if info, err := os.Stat(extRODir); err != nil {
+		t.Fatalf("external read-only dir missing: %v", err)
+	} else if got := info.Mode().Perm(); got != 0o555 {
+		t.Fatalf("external read-only dir permissions changed: got %04o, want 0555", got)
+	}
+}

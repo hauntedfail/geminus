@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"strings"
 	"sync"
 	"time"
@@ -29,150 +28,6 @@ type Endpoint struct {
 	sendMu    sync.Mutex
 }
 
-// DialSession performs a Hybrid PQ Noise_IK initiator handshake over bearer,
-// promotes UDP endpoints to rotating one-time session BTP tags, and returns
-// a live fail-closed P2P Endpoint.
-func DialSession(
-	ctx context.Context,
-	bearer FrameConn,
-	local *p2pcrypto.PeerIdentity,
-	remote p2pcrypto.PeerPublic,
-	tier p2pwire.TransportMode,
-	store *p2pwire.LocalStore,
-) (*Endpoint, error) {
-	if !tier.IsPrivacyP2P() {
-		return nil, p2pwire.ErrFailClosed
-	}
-	pol := p2pwire.NewPolicy(tier)
-	hs, msg1, err := p2pcrypto.NewInitiatorHandshake(local, remote)
-	if err != nil {
-		return nil, err
-	}
-	defer hs.Close()
-	if err := bearer.SendFrame(ctx, msg1); err != nil {
-		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
-		return nil, fmt.Errorf("%w: send msg1: %w", p2pwire.ErrFailClosed, err)
-	}
-	const maxRelayStaleFrames = 16
-	_, isRelay := bearer.(*RelayFrameConn)
-	var keys *p2pcrypto.SessionKeys
-	var udpSrc *net.UDPAddr
-	for attempt := 0; ; attempt++ {
-		var msg2 []byte
-		if udp, ok := bearer.(*UDPPeerEndpoint); ok {
-			msg2, udpSrc, err = udp.recvFrameWithAddr(ctx)
-		} else {
-			msg2, err = bearer.RecvFrame(ctx)
-		}
-		if err != nil {
-			_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
-			return nil, fmt.Errorf("%w: recv msg2: %w", p2pwire.ErrFailClosed, err)
-		}
-		if !isRelay {
-			keys, err = hs.Complete(msg2)
-			if err != nil {
-				return nil, err
-			}
-			break
-		}
-		keys, err = hs.TryComplete(msg2)
-		if err == nil {
-			break
-		}
-		if attempt >= maxRelayStaleFrames || (!errors.Is(err, p2pcrypto.ErrHandshakeInvalid) && !errors.Is(err, p2pcrypto.ErrHandshakeAuthFail)) {
-			return nil, err
-		}
-	}
-	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
-		udp.commitRemoteAddr(udpSrc)
-		if err := udp.ActivateSessionTags(keys.DemuxRoot, true); err != nil {
-			return nil, err
-		}
-	}
-	return &Endpoint{
-		Bearer:    bearer,
-		Session:   p2pcrypto.NewSession(keys, true),
-		LocalID:   local,
-		RemotePub: remote,
-		Policy:    pol,
-		Store:     store,
-		DemuxRoot: keys.DemuxRoot,
-	}, nil
-}
-
-// AcceptSession completes a Hybrid PQ Noise_IK responder handshake over bearer
-// against an explicit pinned allowlist of authorized peers.
-func AcceptSession(
-	ctx context.Context,
-	bearer FrameConn,
-	local *p2pcrypto.PeerIdentity,
-	allowedPeers []p2pcrypto.PeerPublic,
-	tier p2pwire.TransportMode,
-	store *p2pwire.LocalStore,
-) (*Endpoint, error) {
-	if !tier.IsPrivacyP2P() {
-		return nil, p2pwire.ErrFailClosed
-	}
-	pol := p2pwire.NewPolicy(tier)
-	var msg1 []byte
-	var udpSrc *net.UDPAddr
-	var err error
-	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
-		udp.ResetHandshakeTags()
-		msg1, udpSrc, err = udp.recvFrameWithAddr(ctx)
-	} else {
-		msg1, err = bearer.RecvFrame(ctx)
-	}
-	if err != nil {
-		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
-		return nil, fmt.Errorf("%w: recv msg1: %w", p2pwire.ErrFailClosed, err)
-	}
-	return acceptSessionFromMsg1(ctx, bearer, local, allowedPeers, tier, store, msg1, udpSrc)
-}
-
-func acceptSessionFromMsg1(
-	ctx context.Context,
-	bearer FrameConn,
-	local *p2pcrypto.PeerIdentity,
-	allowedPeers []p2pcrypto.PeerPublic,
-	tier p2pwire.TransportMode,
-	store *p2pwire.LocalStore,
-	msg1 []byte,
-	udpSrc *net.UDPAddr,
-) (*Endpoint, error) {
-	if !tier.IsPrivacyP2P() {
-		return nil, p2pwire.ErrFailClosed
-	}
-	pol := p2pwire.NewPolicy(tier)
-	keys, remote, msg2, err := p2pcrypto.AcceptResponderHandshake(local, allowedPeers, msg1)
-	if err != nil {
-		return nil, err
-	}
-	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
-		udp.ResetHandshakeTags()
-		udp.commitRemoteAddr(udpSrc)
-		if err := udp.prepareSessionRecvTags(keys.DemuxRoot, false); err != nil {
-			return nil, err
-		}
-	}
-	if err := bearer.SendFrame(ctx, msg2); err != nil {
-		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
-		return nil, fmt.Errorf("%w: send msg2: %w", p2pwire.ErrFailClosed, err)
-	}
-	if udp, ok := bearer.(*UDPPeerEndpoint); ok {
-		udp.activateSessionSendTags(keys.DemuxRoot, false)
-	}
-	return &Endpoint{
-		Bearer:    bearer,
-		Session:   p2pcrypto.NewSession(keys, false),
-		LocalID:   local,
-		RemotePub: remote,
-		Policy:    pol,
-		Store:     store,
-		DemuxRoot: keys.DemuxRoot,
-	}, nil
-}
-
 // SendEncrypted seals payload into a strictly bucket-padded Layer 2 frame and sends it.
 func (e *Endpoint) SendEncrypted(ctx context.Context, streamClass, kind uint8, payload []byte) error {
 	e.sendMu.Lock()
@@ -191,13 +46,14 @@ func (e *Endpoint) SendEncrypted(ctx context.Context, streamClass, kind uint8, p
 // RecvEncrypted reads the next authenticated Layer 2 data frame, silently discarding
 // authenticated cover ticks after verifying their AEAD tag and replay sequence.
 func (e *Endpoint) RecvEncrypted(ctx context.Context) (*p2pcrypto.DecodedFrame, error) {
-	udp, isUDP := e.Bearer.(*UDPPeerEndpoint)
+	dg, isDG := e.Bearer.(DatagramSessionBearer)
+	toleratesStale := bearerToleratesStaleFrames(e.Bearer)
 	for {
 		var raw []byte
-		var udpSrc *net.UDPAddr
+		var peerSrc any
 		var err error
-		if isUDP {
-			raw, udpSrc, err = udp.recvFrameWithAddr(ctx)
+		if isDG {
+			raw, peerSrc, err = dg.RecvFrameWithSource(ctx)
 		} else {
 			raw, err = e.Bearer.RecvFrame(ctx)
 		}
@@ -207,20 +63,20 @@ func (e *Endpoint) RecvEncrypted(ctx context.Context) (*p2pcrypto.DecodedFrame, 
 		}
 		dec, err := e.Session.Open(raw)
 		if err != nil {
-			// On a shared blind relay slot, multiple concurrent Noise_IK
-			// sessions for the same peer share the return slot. Frames sealed
-			// under a different session's keys (or another session's msg2)
-			// fail the O(1) session-bound tag check without mutating ratchet
-			// state; skip them while still failing closed on replay/rollback.
-			if _, isRelay := e.Bearer.(*RelayFrameConn); isRelay &&
+			// On a shared blind relay or multi-relay slot, multiple concurrent
+			// Noise_IK sessions for the same peer share the return slot. Frames
+			// sealed under another session's keys fail the O(1) session-bound
+			// tag check without mutating ratchet state; skip them while still
+			// failing closed on replay/rollback.
+			if toleratesStale &&
 				!errors.Is(err, p2pcrypto.ErrReplayDetected) &&
 				!errors.Is(err, p2pcrypto.ErrEpochRollback) {
 				continue
 			}
 			return nil, err
 		}
-		if isUDP {
-			udp.commitRemoteAddr(udpSrc)
+		if isDG {
+			dg.CommitSource(peerSrc)
 		}
 		if dec.Kind == p2pcrypto.FrameKindCover {
 			continue
