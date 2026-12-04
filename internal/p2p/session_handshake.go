@@ -32,23 +32,27 @@ func DialSession(
 		return nil, err
 	}
 	defer hs.Close()
-	if err := bearer.SendFrame(ctx, msg1); err != nil {
-		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
-		return nil, fmt.Errorf("%w: send msg1: %w", p2pwire.ErrFailClosed, err)
-	}
 	const maxRelayStaleFrames = 16
 	toleratesStale := bearerToleratesStaleFrames(bearer)
+	if err := bearer.SendFrame(ctx, msg1); err != nil {
+		if !(toleratesStale && ctx.Err() == nil && !IsBearerClosed(bearer) && isRecoverablePublishReject(err)) {
+			_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
+			return nil, fmt.Errorf("%w: send msg1: %w", p2pwire.ErrFailClosed, err)
+		}
+	}
 	dg, isDG := bearer.(DatagramSessionBearer)
 	var keys *p2pcrypto.SessionKeys
 	var peerSrc any
 	nextRetry := time.Now().Add(msg1RetryInterval)
 	for attempt := 0; ; {
-		// Ephemeral relays may accept msg1 before the peer is subscribed.
+		// Ephemeral relays may accept or reject msg1 before the peer is subscribed.
 		// Retransmit the identical handshake, never create new handshake state.
 		if toleratesStale && !time.Now().Before(nextRetry) {
 			if err := bearer.SendFrame(ctx, msg1); err != nil {
-				_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
-				return nil, fmt.Errorf("%w: resend msg1: %w", p2pwire.ErrFailClosed, err)
+				if !(ctx.Err() == nil && !IsBearerClosed(bearer) && isRecoverablePublishReject(err)) {
+					_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
+					return nil, fmt.Errorf("%w: resend msg1: %w", p2pwire.ErrFailClosed, err)
+				}
 			}
 			nextRetry = time.Now().Add(msg1RetryInterval)
 		}
@@ -182,6 +186,9 @@ func acceptSessionFromMsg1Guarded(
 	if err := bearer.SendFrame(ctx, msg2); err != nil {
 		_ = pol.ApplyAutomatic(p2pwire.EventNetworkDrop)
 		return nil, fmt.Errorf("%w: send msg2: %w", p2pwire.ErrFailClosed, err)
+	}
+	if !isDG && bearerToleratesStaleFrames(bearer) {
+		replay.CacheReply(msg1, bearer, msg2)
 	}
 	if isDG {
 		dg.ActivateSessionSendTags(keys.DemuxRoot, false)

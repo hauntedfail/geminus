@@ -318,7 +318,9 @@ func TestNostrBIP340OfficialVectors(t *testing.T) {
 // & signatures and emitting NIP-01 EOSE and OK acknowledgements.
 type mockNostrRelay struct {
 	mu       sync.Mutex
+	conns    map[*wsConn]struct{}
 	subs     map[*wsConn]map[string]string // ws -> subID -> pTag
+	closed   bool
 	seen     int
 	reqCount int
 
@@ -327,7 +329,36 @@ type mockNostrRelay struct {
 }
 
 func newMockNostrRelay() *mockNostrRelay {
-	return &mockNostrRelay{subs: make(map[*wsConn]map[string]string)}
+	return &mockNostrRelay{
+		conns: make(map[*wsConn]struct{}),
+		subs:  make(map[*wsConn]map[string]string),
+	}
+}
+
+func (m *mockNostrRelay) closeAllConns() {
+	m.mu.Lock()
+	m.closed = true
+	active := make([]*wsConn, 0, len(m.conns))
+	for ws := range m.conns {
+		active = append(active, ws)
+	}
+	m.mu.Unlock()
+	for _, ws := range active {
+		_ = ws.Close()
+	}
+}
+
+func (m *mockNostrRelay) hasSubscriber(pTag string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, subMap := range m.subs {
+		for _, wantTag := range subMap {
+			if wantTag == pTag {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (m *mockNostrRelay) getReqCount() int {
@@ -343,12 +374,28 @@ func (m *mockNostrRelay) getSeenCount() int {
 }
 
 func (m *mockNostrRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		http.Error(w, "relay closed", http.StatusServiceUnavailable)
+		return
+	}
+	m.mu.Unlock()
 	ws, err := upgradeWS(w, r)
 	if err != nil {
 		return
 	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = ws.Close()
+		return
+	}
+	m.conns[ws] = struct{}{}
+	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
+		delete(m.conns, ws)
 		delete(m.subs, ws)
 		m.mu.Unlock()
 		_ = ws.Close()
@@ -461,10 +508,18 @@ func TestNostrMultiRelayPQSessionFailoverAndChunking(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	r1 := httptest.NewServer(newMockNostrRelay())
-	r2 := httptest.NewServer(newMockNostrRelay())
-	defer r1.Close()
-	defer r2.Close()
+	relay1 := newMockNostrRelay()
+	relay2 := newMockNostrRelay()
+	r1 := httptest.NewServer(relay1)
+	r2 := httptest.NewServer(relay2)
+	defer func() {
+		relay1.closeAllConns()
+		r1.Close()
+	}()
+	defer func() {
+		relay2.closeAllConns()
+		r2.Close()
+	}()
 
 	u1 := "ws" + strings.TrimPrefix(r1.URL, "http")
 	u2 := "ws" + strings.TrimPrefix(r2.URL, "http")
@@ -490,12 +545,16 @@ func TestNostrMultiRelayPQSessionFailoverAndChunking(t *testing.T) {
 	}
 	defer ln.Close()
 
+	serverFCCh := make(chan *NostrFrameConn, 1)
 	srvErr := make(chan error, 1)
 	go func() {
 		fc, err := ln.Accept(ctx)
 		if err != nil {
 			srvErr <- err
 			return
+		}
+		if nfc, ok := fc.(*NostrFrameConn); ok {
+			serverFCCh <- nfc
 		}
 		ep, err := AcceptSession(ctx, fc, serverID, []p2pcrypto.PeerPublic{clientID.Public()}, tier, nil)
 		if err != nil {
@@ -526,6 +585,11 @@ func TestNostrMultiRelayPQSessionFailoverAndChunking(t *testing.T) {
 		t.Fatalf("dial nostr: %v", err)
 	}
 	defer dialFC.Close()
+	clientNostr, ok := dialFC.(*NostrFrameConn)
+	if !ok {
+		t.Fatalf("expected *NostrFrameConn, got %T", dialFC)
+	}
+	serverNostr := <-serverFCCh
 
 	ep, err := DialSession(ctx, dialFC, clientID, serverID.Public(), dialTier, nil)
 	if err != nil {
@@ -544,15 +608,35 @@ func TestNostrMultiRelayPQSessionFailoverAndChunking(t *testing.T) {
 		t.Fatalf("turn1 mismatch len=%d want=%d", len(got1), len("echo:"+bigPayload))
 	}
 
-	// Kill relay 1 mid-session: Turn 2 must still succeed seamlessly over relay 2
+	// Kill relay 1 mid-session (closing all hijacked WebSockets too) and wait
+	// until both client and server observe relay 1 disconnect before Turn 2.
+	relay1.closeAllConns()
 	r1.Close()
-	time.Sleep(50 * time.Millisecond)
+	disconnectDL := time.Now().Add(2 * time.Second)
+	for time.Now().Before(disconnectDL) {
+		if clientNostr.links[0].currentWS() == nil && serverNostr.links[0].currentWS() == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if clientNostr.links[0].currentWS() != nil || serverNostr.links[0].currentWS() != nil {
+		t.Fatalf("relay 1 disconnect not observed (clientWS=%v serverWS=%v)",
+			clientNostr.links[0].currentWS() != nil, serverNostr.links[0].currentWS() != nil)
+	}
+	r1Before := relay1.getSeenCount()
+	r2Before := relay2.getSeenCount()
 
 	got2, err := ep.SendPromptAndRecv(ctx, ownerPriv, p2pwire.PromptEnvelope{
 		SessionID: "nostr-s1", TurnNonce: "n2", Runtime: "hermes", CWD: ".", Payload: "after-failover", Timestamp: time.Now().Unix(),
 	}, nil)
 	if err != nil || got2 != "echo:after-failover" {
 		t.Fatalf("turn2 after failover: got=%q err=%v", got2, err)
+	}
+	if relay1.getSeenCount() != r1Before {
+		t.Fatalf("closed relay 1 saw new events during failover turn: before=%d after=%d", r1Before, relay1.getSeenCount())
+	}
+	if relay2.getSeenCount() <= r2Before {
+		t.Fatalf("relay 2 did not carry failover turn: before=%d after=%d", r2Before, relay2.getSeenCount())
 	}
 	if err := <-srvErr; err != nil {
 		t.Fatalf("server error: %v", err)
@@ -1324,4 +1408,737 @@ func TestNostrReadinessGraceConnectsSiblingRelays(t *testing.T) {
 			t.Fatalf("SendFrame over healthy relay failed: %v", err)
 		}
 	})
+}
+
+// TestNostrLostMsg2RecoversOnMsg1Retransmit verifies that when a relay accepts
+// the responder's first msg2 (OK true) but drops delivery to the initiator,
+// the responder's shared receive loop resends the exact cached msg2 upon msg1
+// retransmission without creating a second session or resetting the active one.
+func TestNostrLostMsg2RecoversOnMsg1Retransmit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	slotA, slotB := makeTestSlotPair(0xe1, 0xe2)
+	serverToClientTag := nostrSlotTag(slotB)
+
+	var mu sync.Mutex
+	var firstMsg2, secondMsg2 []byte
+	var msg2Count int
+
+	relay := newMockNostrRelay()
+	relay.onEVENT = func(_ *wsConn, ev nostrEvent, _ int) (bool, bool) {
+		if nostrEventHasPTag(ev.Tags, serverToClientTag) {
+			raw, err := base64.StdEncoding.DecodeString(ev.Content)
+			if err == nil && len(raw) >= nostrChunkHeaderBytes {
+				payload := append([]byte(nil), raw[nostrChunkHeaderBytes:]...)
+				mu.Lock()
+				msg2Count++
+				n := msg2Count
+				if n == 1 {
+					firstMsg2 = payload
+				} else if n == 2 {
+					secondMsg2 = payload
+				}
+				mu.Unlock()
+				if n == 1 {
+					// Relay accepts first msg2 with OK true but drops delivery.
+					return true, false
+				}
+			}
+		}
+		return true, true
+	}
+	srv := httptest.NewServer(relay)
+	defer func() {
+		relay.closeAllConns()
+		srv.Close()
+	}()
+	relayURL := wsURLFromServer(srv)
+
+	serverID, _ := p2pcrypto.GenerateIdentity()
+	clientID, _ := p2pcrypto.GenerateIdentity()
+	ownerPub, ownerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serverFC, err := DialNostrRelays(ctx, []string{relayURL}, nil, slotB, slotA)
+	if err != nil {
+		t.Fatalf("server DialNostrRelays: %v", err)
+	}
+	defer serverFC.Close()
+
+	replay := newMsg1ReplayGuard(msg1ReplayCapacity)
+	// Also pre-record an unrelated msg1 without a cached reply to verify
+	// uncached duplicates stay silently dropped.
+	uncachedMsg1 := []byte("rejected-or-uncached-msg1")
+	if !replay.RecordIfNew(uncachedMsg1) {
+		t.Fatal("expected uncached msg1 to record cleanly")
+	}
+
+	var handledTurns atomic.Int32
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	defer serveCancel()
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- serveSharedBearerSessions(
+			serveCtx,
+			serverFC,
+			serverID,
+			[]p2pcrypto.PeerPublic{clientID.Public()},
+			p2pwire.ModeP2PPrivacyTier1,
+			nil,
+			[]ed25519.PublicKey{ownerPub},
+			false,
+			replay,
+			func(_ context.Context, p p2pwire.PromptEnvelope, emit func(string)) (string, error) {
+				handledTurns.Add(1)
+				reply := "echo:" + p.Payload
+				emit(reply)
+				return reply, nil
+			},
+		)
+	}()
+
+	clientFC, err := DialNostrRelays(ctx, []string{relayURL}, nil, slotA, slotB)
+	if err != nil {
+		t.Fatalf("client DialNostrRelays: %v", err)
+	}
+	defer clientFC.Close()
+
+	// Sending the uncached duplicate msg1 must be dropped silently (no msg2 sent).
+	if err := clientFC.SendFrame(ctx, uncachedMsg1); err != nil {
+		t.Fatalf("send uncached duplicate msg1: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	if msg2Count != 0 {
+		mu.Unlock()
+		t.Fatalf("expected uncached duplicate msg1 to emit 0 replies, got %d", msg2Count)
+	}
+	mu.Unlock()
+
+	ep, err := DialSession(ctx, clientFC, clientID, serverID.Public(), p2pwire.ModeP2PPrivacyTier1, nil)
+	if err != nil {
+		t.Fatalf("DialSession did not recover after dropped first msg2: %v", err)
+	}
+
+	mu.Lock()
+	gotFirst := append([]byte(nil), firstMsg2...)
+	gotSecond := append([]byte(nil), secondMsg2...)
+	mu.Unlock()
+	if len(gotFirst) == 0 || !bytes.Equal(gotFirst, gotSecond) {
+		t.Fatalf("expected exact cached msg2 resend (first=%dB second=%dB equal=%v)",
+			len(gotFirst), len(gotSecond), bytes.Equal(gotFirst, gotSecond))
+	}
+
+	for i, text := range []string{"turn-one", "turn-two"} {
+		got, err := ep.SendPromptAndRecv(ctx, ownerPriv, p2pwire.PromptEnvelope{
+			SessionID: "nostr-lost-msg2",
+			TurnNonce: strings.Repeat("n", i+1),
+			Runtime:   "hermes",
+			CWD:       ".",
+			Payload:   text,
+			Timestamp: time.Now().Unix(),
+		}, nil)
+		if err != nil {
+			t.Fatalf("turn %d failed: %v", i+1, err)
+		}
+		if got != "echo:"+text {
+			t.Fatalf("turn %d reply mismatch: got=%q want=%q", i+1, got, "echo:"+text)
+		}
+	}
+	if handledTurns.Load() != 2 {
+		t.Fatalf("expected 2 turns on the single session, got %d", handledTurns.Load())
+	}
+
+	serveCancel()
+	_ = serverFC.Close()
+	if err := <-serveErr; err != nil {
+		t.Fatalf("serveSharedBearerSessions returned error: %v", err)
+	}
+}
+
+// TestNostrDialSessionRecoversFromRelayOKFalseUntilPeerSubscribes verifies that
+// SendFrame still fails on OK false while DialSession retries publishing the
+// exact same msg1 until the peer subscribes and the relay accepts it.
+func TestNostrDialSessionRecoversFromRelayOKFalseUntilPeerSubscribes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	slotA, slotB := makeTestSlotPair(0xe3, 0xe4)
+	clientToServerTag := nostrSlotTag(slotA)
+
+	var mu sync.Mutex
+	var rejectedMsg1 []byte
+	var acceptedMsg1 []byte
+	rejectedCh := make(chan struct{}, 8)
+
+	relay := newMockNostrRelay()
+	relay.onEVENT = func(ws *wsConn, ev nostrEvent, _ int) (bool, bool) {
+		if nostrEventHasPTag(ev.Tags, clientToServerTag) {
+			raw, err := base64.StdEncoding.DecodeString(ev.Content)
+			var frame []byte
+			if err == nil && len(raw) >= nostrChunkHeaderBytes {
+				frame = append([]byte(nil), raw[nostrChunkHeaderBytes:]...)
+			}
+			if !relay.hasSubscriber(clientToServerTag) {
+				mu.Lock()
+				if rejectedMsg1 == nil {
+					rejectedMsg1 = frame
+				}
+				mu.Unlock()
+				rej, _ := json.Marshal([]any{"OK", ev.ID, false, "no active subscribers"})
+				_ = ws.WriteText(rej)
+				select {
+				case rejectedCh <- struct{}{}:
+				default:
+				}
+				return false, false
+			}
+			mu.Lock()
+			if acceptedMsg1 == nil {
+				acceptedMsg1 = frame
+			}
+			mu.Unlock()
+		}
+		return true, true
+	}
+	srv := httptest.NewServer(relay)
+	defer func() {
+		relay.closeAllConns()
+		srv.Close()
+	}()
+	relayURL := wsURLFromServer(srv)
+
+	serverID, _ := p2pcrypto.GenerateIdentity()
+	clientID, _ := p2pcrypto.GenerateIdentity()
+
+	clientFC, err := DialNostrRelays(ctx, []string{relayURL}, nil, slotA, slotB)
+	if err != nil {
+		t.Fatalf("client DialNostrRelays: %v", err)
+	}
+	defer clientFC.Close()
+
+	// Verify SendFrame itself still strictly fails closed on OK false.
+	if err := clientFC.SendFrame(ctx, []byte("probe-no-sub")); !errors.Is(err, ErrBearerFailed) {
+		t.Fatalf("expected SendFrame to fail with ErrBearerFailed on OK false, got %v", err)
+	}
+	// Reset recorded rejectedMsg1 after the probe.
+	mu.Lock()
+	rejectedMsg1 = nil
+	mu.Unlock()
+	for len(rejectedCh) > 0 {
+		<-rejectedCh
+	}
+
+	type dialRes struct {
+		ep  *Endpoint
+		err error
+	}
+	resCh := make(chan dialRes, 1)
+	go func() {
+		ep, err := DialSession(ctx, clientFC, clientID, serverID.Public(), p2pwire.ModeP2PPrivacyTier1, nil)
+		resCh <- dialRes{ep, err}
+	}()
+
+	// Wait until the relay has rejected the initial msg1 with OK false.
+	select {
+	case <-rejectedCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for initial msg1 OK false rejection")
+	}
+
+	// Now subscribe the responder and accept the retried handshake.
+	serverFC, err := DialNostrRelays(ctx, []string{relayURL}, nil, slotB, slotA)
+	if err != nil {
+		t.Fatalf("server DialNostrRelays: %v", err)
+	}
+	defer serverFC.Close()
+
+	epServer, err := AcceptSession(ctx, serverFC, serverID, []p2pcrypto.PeerPublic{clientID.Public()}, p2pwire.ModeP2PPrivacyTier1, nil)
+	if err != nil {
+		t.Fatalf("AcceptSession: %v", err)
+	}
+
+	var epClient *Endpoint
+	select {
+	case r := <-resCh:
+		if r.err != nil {
+			t.Fatalf("DialSession failed to recover from OK false: %v", r.err)
+		}
+		epClient = r.ep
+	case <-ctx.Done():
+		t.Fatal("DialSession timed out waiting for retry after OK false")
+	}
+
+	mu.Lock()
+	if len(rejectedMsg1) == 0 || !bytes.Equal(rejectedMsg1, acceptedMsg1) {
+		mu.Unlock()
+		t.Fatalf("expected identical msg1 across OK false retry (rejected=%dB accepted=%dB)", len(rejectedMsg1), len(acceptedMsg1))
+	}
+	mu.Unlock()
+
+	if err := epClient.SendEncrypted(ctx, p2pwire.StreamInteractive, p2pcrypto.FrameKindData, []byte("after-ok-false-recovery")); err != nil {
+		t.Fatalf("SendEncrypted: %v", err)
+	}
+	got, err := epServer.RecvEncrypted(ctx)
+	if err != nil || string(got.Payload) != "after-ok-false-recovery" {
+		t.Fatalf("RecvEncrypted: got=%v err=%v", got, err)
+	}
+
+	// Permanent/closed bearer errors must still fail fast without waiting for retry.
+	closedFC, err := DialNostrRelays(ctx, []string{relayURL}, nil, slotA, slotB)
+	if err != nil {
+		t.Fatalf("dial closedFC: %v", err)
+	}
+	_ = closedFC.Close()
+	start := time.Now()
+	if _, err := DialSession(ctx, closedFC, clientID, serverID.Public(), p2pwire.ModeP2PPrivacyTier1, nil); err == nil {
+		t.Fatal("expected DialSession on closed bearer to fail")
+	}
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("closed bearer DialSession did not fail fast: took %v", elapsed)
+	}
+}
+
+// TestNostrDriverDialFailureReturnsNilFrameConn verifies that a failed
+// nostrDriver.Dial returns a true nil FrameConn interface, not a typed nil.
+func TestNostrDriverDialFailureReturnsNilFrameConn(t *testing.T) {
+	withNostrTimings(t, 120*time.Millisecond, time.Second, time.Second, 50*time.Millisecond)
+	relay := newMockNostrRelay()
+	relay.onREQ = func(ws *wsConn, subID, _ string, _ int) bool {
+		closedMsg, _ := json.Marshal([]any{"CLOSED", subID, "denied"})
+		_ = ws.WriteText(closedMsg)
+		return false
+	}
+	srv := httptest.NewServer(relay)
+	defer func() {
+		relay.closeAllConns()
+		srv.Close()
+	}()
+
+	slotA := hex.EncodeToString(bytes.Repeat([]byte{0x12}, RelaySlotSize))
+	slotB := hex.EncodeToString(bytes.Repeat([]byte{0x34}, RelaySlotSize))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := (nostrDriver{}).Dial(ctx, TransportSpec{
+		Driver:  "nostr",
+		Relays:  []string{wsURLFromServer(srv)},
+		SlotIn:  slotA,
+		SlotOut: slotB,
+	}, DialContext{})
+	if err == nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		t.Fatal("expected nostrDriver.Dial to fail when relay closes subscription")
+	}
+	if conn != nil {
+		t.Fatalf("expected nil FrameConn interface on failed Dial, got typed non-nil %T", conn)
+	}
+}
+
+type observingNostrListener struct {
+	Listener
+	onAccept func(fc FrameConn, n int)
+	count    atomic.Int32
+}
+
+func (l *observingNostrListener) Accept(ctx context.Context) (FrameConn, error) {
+	fc, err := l.Listener.Accept(ctx)
+	if err == nil && l.onAccept != nil {
+		n := int(l.count.Add(1))
+		l.onAccept(fc, n)
+	}
+	return fc, err
+}
+
+// TestNostrListenerAcceptsSecondSessionAfterFirstExits verifies that a Nostr
+// listener dials a fresh NostrFrameConn on subsequent Accept calls so a shared
+// listener loop serves a second session after the first bearer exits with error.
+func TestNostrListenerAcceptsSecondSessionAfterFirstExits(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	relay := newMockNostrRelay()
+	srv := httptest.NewServer(relay)
+	defer func() {
+		relay.closeAllConns()
+		srv.Close()
+	}()
+	relayURL := wsURLFromServer(srv)
+
+	slotA := hex.EncodeToString(bytes.Repeat([]byte{0x71}, RelaySlotSize))
+	slotB := hex.EncodeToString(bytes.Repeat([]byte{0x72}, RelaySlotSize))
+
+	serverID, _ := p2pcrypto.GenerateIdentity()
+	clientID, _ := p2pcrypto.GenerateIdentity()
+	ownerPub, ownerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawLn, tier, err := ListenTransport(ctx, TransportSpec{
+		Driver:  "nostr",
+		Relays:  []string{relayURL},
+		SlotIn:  slotA,
+		SlotOut: slotB,
+	}, ListenContext{LocalID: serverID, AllowedPeers: []p2pcrypto.PeerPublic{clientID.Public()}})
+	if err != nil {
+		t.Fatalf("ListenTransport nostr: %v", err)
+	}
+	defer rawLn.Close()
+
+	firstFCCh := make(chan FrameConn, 1)
+	secondFCCh := make(chan FrameConn, 1)
+	obsLn := &observingNostrListener{
+		Listener: rawLn,
+		onAccept: func(fc FrameConn, n int) {
+			if n == 1 {
+				firstFCCh <- fc
+			} else if n == 2 {
+				secondFCCh <- fc
+			}
+		},
+	}
+
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	defer serveCancel()
+	loopErr := make(chan error, 1)
+	go func() {
+		loopErr <- serveSharedListenerLoop(
+			serveCtx,
+			obsLn,
+			serverID,
+			[]p2pcrypto.PeerPublic{clientID.Public()},
+			tier,
+			nil,
+			[]ed25519.PublicKey{ownerPub},
+			false,
+			newMsg1ReplayGuard(msg1ReplayCapacity),
+			func(_ context.Context, p p2pwire.PromptEnvelope, emit func(string), _ AskCallback) (string, error) {
+				reply := "echo:" + p.Payload
+				emit(reply)
+				return reply, nil
+			},
+		)
+	}()
+
+	var firstServerFC FrameConn
+	select {
+	case firstServerFC = <-firstFCCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for first listener Accept")
+	}
+
+	// Session 1 succeeds over the initially accepted NostrFrameConn.
+	dial1, dialTier, err := DialTransport(ctx, TransportSpec{
+		Driver:  "nostr",
+		Relays:  []string{relayURL},
+		SlotIn:  slotB,
+		SlotOut: slotA,
+	}, DialContext{LocalID: clientID, RemotePub: serverID.Public()})
+	if err != nil {
+		t.Fatalf("dial session 1: %v", err)
+	}
+	ep1, err := DialSession(ctx, dial1, clientID, serverID.Public(), dialTier, nil)
+	if err != nil {
+		_ = dial1.Close()
+		t.Fatalf("DialSession 1: %v", err)
+	}
+	got1, err := ep1.SendPromptAndRecv(ctx, ownerPriv, p2pwire.PromptEnvelope{
+		SessionID: "nostr-ln-s1", TurnNonce: "n1", Runtime: "hermes", CWD: ".", Payload: "first-session", Timestamp: time.Now().Unix(),
+	}, nil)
+	_ = dial1.Close()
+	if err != nil || got1 != "echo:first-session" {
+		t.Fatalf("session 1 turn failed: got=%q err=%v", got1, err)
+	}
+
+	// Force the first server bearer to exit with an error so serveSharedListenerLoop
+	// must re-accept a fresh NostrFrameConn from nostrSharedListener.
+	_ = firstServerFC.Close()
+
+	var secondServerFC FrameConn
+	select {
+	case secondServerFC = <-secondFCCh:
+	case <-ctx.Done():
+		t.Fatal("nostrSharedListener did not accept a second bearer after first exited")
+	}
+	if secondServerFC == firstServerFC {
+		t.Fatal("expected second Accept to return a fresh NostrFrameConn instance")
+	}
+
+	// Session 2 must succeed over the newly accepted NostrFrameConn.
+	dial2, dialTier2, err := DialTransport(ctx, TransportSpec{
+		Driver:  "nostr",
+		Relays:  []string{relayURL},
+		SlotIn:  slotB,
+		SlotOut: slotA,
+	}, DialContext{LocalID: clientID, RemotePub: serverID.Public()})
+	if err != nil {
+		t.Fatalf("dial session 2: %v", err)
+	}
+	defer dial2.Close()
+	ep2, err := DialSession(ctx, dial2, clientID, serverID.Public(), dialTier2, nil)
+	if err != nil {
+		t.Fatalf("DialSession 2: %v", err)
+	}
+	got2, err := ep2.SendPromptAndRecv(ctx, ownerPriv, p2pwire.PromptEnvelope{
+		SessionID: "nostr-ln-s2", TurnNonce: "n2", Runtime: "hermes", CWD: ".", Payload: "second-session", Timestamp: time.Now().Unix(),
+	}, nil)
+	if err != nil || got2 != "echo:second-session" {
+		t.Fatalf("session 2 turn failed: got=%q err=%v", got2, err)
+	}
+
+	serveCancel()
+	_ = rawLn.Close()
+	if err := <-loopErr; err != nil {
+		t.Fatalf("serveSharedListenerLoop returned error: %v", err)
+	}
+	if _, err := rawLn.Accept(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed on Accept after Close, got %v", err)
+	}
+}
+
+// TestNostrErrorsRedactRelayCredentials verifies that userinfo, query tokens,
+// and fragments embedded in relay URLs never leak in publish, setup, validation,
+// or listener Addr diagnostics.
+func TestNostrErrorsRedactRelayCredentials(t *testing.T) {
+	withNostrTimings(t, 2*time.Second, time.Second, time.Second, 50*time.Millisecond)
+	secrets := []string{"alice", "supersecret", "secret123", "fragsecret"}
+	assertNoLeak := func(t *testing.T, label, text string) {
+		t.Helper()
+		for _, s := range secrets {
+			if strings.Contains(text, s) {
+				t.Fatalf("%s leaked credential %q in %q", label, s, text)
+			}
+		}
+	}
+
+	t.Run("publish_reject_redacts_credentials", func(t *testing.T) {
+		relay := newMockNostrRelay()
+		relay.onEVENT = func(ws *wsConn, ev nostrEvent, _ int) (bool, bool) {
+			rej, _ := json.Marshal([]any{"OK", ev.ID, false, "policy-rejected"})
+			_ = ws.WriteText(rej)
+			return false, false
+		}
+		srv := httptest.NewServer(relay)
+		defer func() {
+			relay.closeAllConns()
+			srv.Close()
+		}()
+
+		host := strings.TrimPrefix(srv.URL, "http://")
+		credURL := "ws://alice:supersecret@" + host + "/nostr?token=secret123#fragsecret"
+		slotA, slotB := makeTestSlotPair(0x81, 0x82)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		conn, err := DialNostrRelays(ctx, []string{credURL}, nil, slotA, slotB)
+		if err != nil {
+			t.Fatalf("DialNostrRelays: %v", err)
+		}
+		defer conn.Close()
+
+		err = conn.SendFrame(ctx, []byte("secret-check"))
+		if err == nil {
+			t.Fatal("expected SendFrame error on OK false")
+		}
+		assertNoLeak(t, "SendFrame error", err.Error())
+		if !strings.Contains(err.Error(), host) {
+			t.Fatalf("expected host %q preserved in redacted error, got %q", host, err.Error())
+		}
+	})
+
+	t.Run("setup_closed_and_validation_redact_credentials", func(t *testing.T) {
+		relay := newMockNostrRelay()
+		relay.onREQ = func(ws *wsConn, subID, _ string, _ int) bool {
+			closedMsg, _ := json.Marshal([]any{"CLOSED", subID, "auth-required"})
+			_ = ws.WriteText(closedMsg)
+			return false
+		}
+		srv := httptest.NewServer(relay)
+		defer func() {
+			relay.closeAllConns()
+			srv.Close()
+		}()
+
+		host := strings.TrimPrefix(srv.URL, "http://")
+		credURL := "ws://alice:supersecret@" + host + "/nostr?token=secret123#fragsecret"
+		slotA, slotB := makeTestSlotPair(0x83, 0x84)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, err := DialNostrRelays(ctx, []string{credURL}, nil, slotA, slotB)
+		if err == nil {
+			t.Fatal("expected DialNostrRelays error on CLOSED")
+		}
+		assertNoLeak(t, "DialNostrRelays setup error", err.Error())
+
+		_, badErr := normalizeNostrRelays([]string{"http://alice:supersecret@relay.example.com/ws?token=secret123#fragsecret"})
+		if badErr == nil {
+			t.Fatal("expected normalizeNostrRelays error for http:// scheme")
+		}
+		assertNoLeak(t, "normalizeNostrRelays error", badErr.Error())
+	})
+}
+
+// TestNostrMalformedOKIgnoredBeforeValidOK verifies that malformed NIP-01 OK
+// frames (null/non-bool acceptance, missing reason, null/non-string reason)
+// are rejected by parseNostrOK and do not prematurely resolve a pending waiter
+// before a valid OK arrives.
+func TestNostrMalformedOKIgnoredBeforeValidOK(t *testing.T) {
+	cases := []struct {
+		name         string
+		raw          string
+		wantOK       bool
+		wantAccepted bool
+		wantReason   string
+	}{
+		{name: "null_bool", raw: `["OK","ev1",null,""]`, wantOK: false},
+		{name: "string_bool", raw: `["OK","ev1","true",""]`, wantOK: false},
+		{name: "number_bool", raw: `["OK","ev1",1,""]`, wantOK: false},
+		{name: "missing_reason", raw: `["OK","ev1",true]`, wantOK: false},
+		{name: "null_reason", raw: `["OK","ev1",true,null]`, wantOK: false},
+		{name: "number_reason", raw: `["OK","ev1",false,123]`, wantOK: false},
+		{name: "empty_event_id", raw: `["OK","",true,""]`, wantOK: false},
+		{name: "valid_false_with_reason", raw: `["OK","ev1",false,"rate-limited"]`, wantOK: true, wantAccepted: false, wantReason: "rate-limited"},
+		{name: "valid_true_empty_reason", raw: `["OK","ev1",true,""]`, wantOK: true, wantAccepted: true, wantReason: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			typ, msg, ok := parseNostrWireMessage([]byte(tc.raw))
+			if !ok || typ != "OK" {
+				t.Fatalf("parseNostrWireMessage(%s): typ=%q ok=%v", tc.raw, typ, ok)
+			}
+			_, accepted, reason, parsed := parseNostrOK(msg)
+			if parsed != tc.wantOK {
+				t.Fatalf("parseNostrOK(%s): got ok=%v want %v", tc.raw, parsed, tc.wantOK)
+			}
+			if tc.wantOK && (accepted != tc.wantAccepted || reason != tc.wantReason) {
+				t.Fatalf("parseNostrOK(%s): got accepted=%v reason=%q want accepted=%v reason=%q",
+					tc.raw, accepted, reason, tc.wantAccepted, tc.wantReason)
+			}
+		})
+	}
+
+	t.Run("relay_malformed_ok_followed_by_valid_ok", func(t *testing.T) {
+		withNostrTimings(t, 2*time.Second, time.Second, time.Second, 50*time.Millisecond)
+		relay := newMockNostrRelay()
+		relay.onEVENT = func(ws *wsConn, ev nostrEvent, _ int) (bool, bool) {
+			// Emit malformed OK frames first; none may resolve the pending waiter.
+			malformed := []string{
+				`["OK","` + ev.ID + `",null,""]`,
+				`["OK","` + ev.ID + `",false]`,
+				`["OK","` + ev.ID + `",false,null]`,
+				`["OK","` + ev.ID + `",false,42]`,
+			}
+			for _, m := range malformed {
+				_ = ws.WriteText([]byte(m))
+			}
+			valid, _ := json.Marshal([]any{"OK", ev.ID, true, ""})
+			_ = ws.WriteText(valid)
+			return false, false
+		}
+		srv := httptest.NewServer(relay)
+		defer func() {
+			relay.closeAllConns()
+			srv.Close()
+		}()
+
+		slotA, slotB := makeTestSlotPair(0x85, 0x86)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		conn, err := DialNostrRelays(ctx, []string{wsURLFromServer(srv)}, nil, slotA, slotB)
+		if err != nil {
+			t.Fatalf("DialNostrRelays: %v", err)
+		}
+		defer conn.Close()
+
+		if err := conn.SendFrame(ctx, []byte("must-ignore-malformed-ok")); err != nil {
+			t.Fatalf("SendFrame failed after malformed OKs preceding valid OK: %v", err)
+		}
+	})
+}
+
+// TestNostrReassemblyMaxChunksBoundary verifies that total == maxNostrChunks
+// (128) is accepted and reassembled, while total == maxNostrChunks + 1 is
+// rejected before signature verification, dedup recording, or map allocation.
+func TestNostrReassemblyMaxChunksBoundary(t *testing.T) {
+	if maxNostrChunks != 128 {
+		t.Fatalf("expected maxNostrChunks == 128, got %d", maxNostrChunks)
+	}
+
+	slotA, slotB := makeTestSlotPair(0x87, 0x88)
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &NostrFrameConn{
+		sendTag:    nostrSlotTag(slotA),
+		recvTag:    nostrSlotTag(slotB),
+		ctx:        runCtx,
+		cancel:     cancel,
+		inFrames:   make(chan []byte, nostrInQueueCap),
+		dedupSet:   make(map[string]struct{}, nostrDedupCap),
+		dedupOrder: make([]string, 0, nostrDedupCap),
+		reassembly: make(map[uint32]*nostrReassembly),
+	}
+	tags := [][]string{{"p", c.recvTag}}
+	now := time.Now().Unix()
+
+	makeChunkEvent := func(msgID uint32, idx, total uint16, chunk []byte) nostrEvent {
+		t.Helper()
+		buf := make([]byte, nostrChunkHeaderBytes+len(chunk))
+		binary.BigEndian.PutUint32(buf[0:4], msgID)
+		binary.BigEndian.PutUint16(buf[4:6], idx)
+		binary.BigEndian.PutUint16(buf[6:8], total)
+		copy(buf[8:], chunk)
+		ev, err := nostrSignEphemeralEvent(NostrEphemeralKind, tags, base64.StdEncoding.EncodeToString(buf), now)
+		if err != nil {
+			t.Fatalf("sign chunk event: %v", err)
+		}
+		return ev
+	}
+
+	// 1. total == maxNostrChunks + 1 must be rejected without allocating or recording.
+	tooManyEv := makeChunkEvent(9001, 0, uint16(maxNostrChunks+1), []byte("over-limit"))
+	c.handleIncomingEvent(tooManyEv)
+
+	c.mu.Lock()
+	dedupAfterReject := len(c.dedupSet)
+	reasmAfterReject := len(c.reassembly)
+	c.mu.Unlock()
+	if dedupAfterReject != 0 || reasmAfterReject != 0 || len(c.inFrames) != 0 {
+		t.Fatalf("total=maxNostrChunks+1 mutated state: dedup=%d reassembly=%d inFrames=%d",
+			dedupAfterReject, reasmAfterReject, len(c.inFrames))
+	}
+
+	// 2. total == maxNostrChunks (128 full 8 KiB chunks = exact MaxWireFrameBytes) must succeed.
+	fullPayload := make([]byte, MaxWireFrameBytes)
+	for i := range fullPayload {
+		fullPayload[i] = byte(i % 251)
+	}
+	for idx := 0; idx < maxNostrChunks; idx++ {
+		start := idx * nostrChunkRawBytes
+		end := start + nostrChunkRawBytes
+		ev := makeChunkEvent(9002, uint16(idx), uint16(maxNostrChunks), fullPayload[start:end])
+		c.handleIncomingEvent(ev)
+	}
+
+	recvCtx, recvCancel := context.WithTimeout(context.Background(), time.Second)
+	defer recvCancel()
+	got, err := c.RecvFrame(recvCtx)
+	if err != nil {
+		t.Fatalf("RecvFrame failed for maxNostrChunks (%d) boundary: %v", maxNostrChunks, err)
+	}
+	if !bytes.Equal(got, fullPayload) {
+		t.Fatalf("reassembled 128-chunk frame mismatch: got len=%d want len=%d", len(got), len(fullPayload))
+	}
+	c.mu.Lock()
+	remainingReasm := len(c.reassembly)
+	c.mu.Unlock()
+	if remainingReasm != 0 {
+		t.Fatalf("expected reassembly map cleaned up after completion, got %d entries", remainingReasm)
+	}
 }

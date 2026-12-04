@@ -84,30 +84,19 @@ func TestInteractiveSlashTransportSwitchPreservesSessionID(t *testing.T) {
 	readyCh := make(chan string, 4)
 	readyW := &testLineWriter{ch: readyCh}
 
-	nodeCtx, nodeCancel := context.WithCancel(ctx)
-	nodeErr := make(chan error, 1)
-	go func() {
-		nodeErr <- p2p.ServeMultiListeners(
-			nodeCtx,
-			[]p2p.TransportSpec{
-				{Driver: "relay", URL: wsURL, SlotIn: slotA, SlotOut: slotB},
-				{Driver: "tailscale", Mode: "system", Addr: "127.0.0.1:0"},
-			},
-			serverID,
-			[]p2pcrypto.PeerPublic{clientID.Public()},
-			p2pwire.ModeP2PPrivacyTier1,
-			nil,
-			[]ed25519.PublicKey{ownerPub},
-			false,
-			10*time.Second,
-			handler,
-			readyW,
-		)
-	}()
-	defer func() {
-		nodeCancel()
-		<-nodeErr
-	}()
+	nodeErr, stopNode := startMultiListenerForTest(
+		ctx,
+		[]p2p.TransportSpec{
+			{Driver: "relay", URL: wsURL, SlotIn: slotA, SlotOut: slotB},
+			{Driver: "tailscale", Mode: "system", Addr: "127.0.0.1:0"},
+		},
+		serverID,
+		[]p2pcrypto.PeerPublic{clientID.Public()},
+		ownerPub,
+		handler,
+		readyW,
+	)
+	defer stopNode()
 
 	var tsAddr string
 	for i := 0; i < 2; i++ {
@@ -487,4 +476,115 @@ func (w *testLineWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+func startMultiListenerForTest(
+	ctx context.Context,
+	specs []p2p.TransportSpec,
+	serverID *p2pcrypto.PeerIdentity,
+	allowedPeers []p2pcrypto.PeerPublic,
+	ownerPub ed25519.PublicKey,
+	handler p2p.InteractiveTurnHandler,
+	readyW io.Writer,
+) (<-chan error, func()) {
+	nodeCtx, nodeCancel := context.WithCancel(ctx)
+	nodeErr := make(chan error, 1)
+	go func() {
+		defer close(nodeErr)
+		nodeErr <- p2p.ServeMultiListeners(
+			nodeCtx,
+			specs,
+			serverID,
+			allowedPeers,
+			p2pwire.ModeP2PPrivacyTier1,
+			nil,
+			[]ed25519.PublicKey{ownerPub},
+			false,
+			10*time.Second,
+			handler,
+			readyW,
+		)
+	}()
+	return nodeErr, func() {
+		nodeCancel()
+		<-nodeErr
+	}
+}
+
+func TestStartMultiListenerForTestEarlyExitCleanupDoesNotDeadlock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	serverID, _ := p2pcrypto.GenerateIdentity()
+	clientID, _ := p2pcrypto.GenerateIdentity()
+	ownerPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Early-exit path: ServeMultiListeners fails before READY, the caller
+	// consumes the single error from nodeErr, and deferred stopNode() must not block.
+	nodeErr, stopNode := startMultiListenerForTest(
+		ctx,
+		[]p2p.TransportSpec{{Driver: "nonexistent-driver"}},
+		serverID,
+		[]p2pcrypto.PeerPublic{clientID.Public()},
+		ownerPub,
+		nil,
+		nil,
+	)
+
+	select {
+	case err := <-nodeErr:
+		if err == nil {
+			t.Fatal("expected error from invalid listener spec")
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for early node exit")
+	}
+
+	cleanupDone := make(chan struct{})
+	go func() {
+		defer close(cleanupDone)
+		stopNode()
+	}()
+	select {
+	case <-cleanupDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deferred cleanup deadlocked after consuming early nodeErr")
+	}
+
+	// Normal cancel-and-wait path: start a valid listener, wait for READY, then stop cleanly.
+	readyCh := make(chan string, 2)
+	readyW := &testLineWriter{ch: readyCh}
+	okErr, okStop := startMultiListenerForTest(
+		ctx,
+		[]p2p.TransportSpec{{Driver: "tailscale", Mode: "system", Addr: "127.0.0.1:0"}},
+		serverID,
+		[]p2pcrypto.PeerPublic{clientID.Public()},
+		ownerPub,
+		nil,
+		readyW,
+	)
+	select {
+	case line := <-readyCh:
+		if !strings.HasPrefix(line, "READY TAILSCALE-SYSTEM ") {
+			t.Fatalf("unexpected ready line: %q", line)
+		}
+	case err := <-okErr:
+		t.Fatalf("unexpected early exit: %v", err)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for READY")
+	}
+
+	normalDone := make(chan struct{})
+	go func() {
+		defer close(normalDone)
+		okStop()
+	}()
+	select {
+	case <-normalDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("normal cancel-and-wait cleanup timed out")
+	}
 }

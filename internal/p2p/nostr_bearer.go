@@ -151,6 +151,7 @@ func (c *NostrFrameConn) ToleratesStaleFrames() bool { return true }
 func (c *NostrFrameConn) IsClosed() bool             { return c.closed.Load() }
 
 func (c *NostrFrameConn) dialAndSubscribeRelay(relayURL, subID string) (*wsConn, error) {
+	label := redactRelayURL(relayURL)
 	setupTimeout := nostrSetupTimeout
 	if setupTimeout <= 0 {
 		setupTimeout = wsSetupTimeout
@@ -160,7 +161,7 @@ func (c *NostrFrameConn) dialAndSubscribeRelay(relayURL, subID string) (*wsConn,
 
 	ws, err := dialWSContext(setupCtx, relayURL, c.tlsCfg, nil)
 	if err != nil {
-		return nil, fmt.Errorf("p2p: nostr: dial %s: %w", relayURL, err)
+		return nil, fmt.Errorf("p2p: nostr: dial %s: %w", label, err)
 	}
 
 	reqMsg, err := json.Marshal([]any{
@@ -177,7 +178,7 @@ func (c *NostrFrameConn) dialAndSubscribeRelay(relayURL, subID string) (*wsConn,
 	}
 	if err := ws.WriteTextContext(setupCtx, reqMsg); err != nil {
 		_ = ws.Close()
-		return nil, fmt.Errorf("p2p: nostr: write REQ %s: %w", relayURL, err)
+		return nil, fmt.Errorf("p2p: nostr: write REQ %s: %w", label, err)
 	}
 
 	stopSetup := context.AfterFunc(setupCtx, func() { _ = ws.Close() })
@@ -186,18 +187,18 @@ func (c *NostrFrameConn) dialAndSubscribeRelay(relayURL, subID string) (*wsConn,
 		raw, rerr := ws.ReadText()
 		if rerr != nil {
 			if cerr := setupCtx.Err(); cerr != nil {
-				setupErr = fmt.Errorf("p2p: nostr: wait EOSE %s: %w", relayURL, cerr)
+				setupErr = fmt.Errorf("p2p: nostr: wait EOSE %s: %w", label, cerr)
 			} else {
-				setupErr = fmt.Errorf("p2p: nostr: read before EOSE %s: %w", relayURL, rerr)
+				setupErr = fmt.Errorf("p2p: nostr: read before EOSE %s: %w", label, rerr)
 			}
 			break
 		}
 		done, closedReason, isClosed := c.handleSetupMessage(subID, raw)
 		if isClosed {
 			if closedReason != "" {
-				setupErr = fmt.Errorf("p2p: nostr: relay %s closed subscription %q (%s): %w", relayURL, subID, closedReason, ErrBearerFailed)
+				setupErr = fmt.Errorf("p2p: nostr: relay %s closed subscription %q (%s): %w", label, subID, closedReason, ErrBearerFailed)
 			} else {
-				setupErr = fmt.Errorf("p2p: nostr: relay %s closed subscription %q: %w", relayURL, subID, ErrBearerFailed)
+				setupErr = fmt.Errorf("p2p: nostr: relay %s closed subscription %q: %w", label, subID, ErrBearerFailed)
 			}
 			break
 		}
@@ -216,7 +217,7 @@ func (c *NostrFrameConn) dialAndSubscribeRelay(relayURL, subID string) (*wsConn,
 		if cerr == nil {
 			cerr = context.DeadlineExceeded
 		}
-		return nil, fmt.Errorf("p2p: nostr: EOSE setup deadline %s: %w", relayURL, cerr)
+		return nil, fmt.Errorf("p2p: nostr: EOSE setup deadline %s: %w", label, cerr)
 	}
 	return ws, nil
 }
@@ -374,7 +375,7 @@ func (c *NostrFrameConn) SendFrame(ctx context.Context, frame []byte) error {
 	if total == 0 {
 		total = 1
 	}
-	if total > 0xffff {
+	if total > maxNostrChunks {
 		return ErrOversizedFrame
 	}
 
@@ -469,6 +470,7 @@ func (c *NostrFrameConn) publishToRelays(ctx context.Context, eventID string, wi
 	}
 
 	var firstErr error
+	var rejectErr error
 	pending := launched
 	for pending > 0 {
 		select {
@@ -480,6 +482,9 @@ func (c *NostrFrameConn) publishToRelays(ctx context.Context, eventID string, wi
 				}
 				accepted = true
 				return nil
+			}
+			if rejectErr == nil && isRecoverablePublishReject(err) {
+				rejectErr = err
 			}
 			if firstErr == nil {
 				firstErr = err
@@ -495,6 +500,9 @@ func (c *NostrFrameConn) publishToRelays(ctx context.Context, eventID string, wi
 	}
 	if c.closed.Load() || c.ctx.Err() != nil {
 		return ErrClosed
+	}
+	if rejectErr != nil {
+		return rejectErr
 	}
 	if firstErr == nil {
 		return ErrBearerFailed

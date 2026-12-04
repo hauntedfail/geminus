@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+const maxNostrChunks = (MaxWireFrameBytes + nostrChunkRawBytes - 1) / nostrChunkRawBytes
+
 type nostrReassembly struct {
 	total  uint16
 	chunks map[uint16][]byte
@@ -31,7 +33,7 @@ func (c *NostrFrameConn) handleIncomingEvent(ev nostrEvent) {
 	idx := binary.BigEndian.Uint16(decoded[4:6])
 	total := binary.BigEndian.Uint16(decoded[6:8])
 	chunk := decoded[8:]
-	if total == 0 || idx >= total || len(chunk) > nostrChunkRawBytes {
+	if total == 0 || total > maxNostrChunks || idx >= total || len(chunk) > nostrChunkRawBytes {
 		return
 	}
 	if total == 1 && len(chunk) > MaxWireFrameBytes {
@@ -71,6 +73,9 @@ func (c *NostrFrameConn) markEventSeen(id string) bool {
 }
 
 func (c *NostrFrameConn) reassembleChunk(msgID uint32, idx, total uint16, chunk []byte) []byte {
+	if total == 0 || total > maxNostrChunks || idx >= total {
+		return nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()

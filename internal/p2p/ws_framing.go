@@ -22,20 +22,22 @@ import (
 )
 
 const (
-	wsGUID        = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	wsOpCont      = 0x0
-	wsOpText      = 0x1
-	wsOpBinary    = 0x2
-	wsOpClose     = 0x8
-	wsOpPing      = 0x9
-	wsOpPong      = 0xA
-	wsMaxPayload  = 2 << 20 // 2 MiB
-	wsDialTimeout = 10 * time.Second
+	wsGUID              = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	wsOpCont            = 0x0
+	wsOpText            = 0x1
+	wsOpBinary          = 0x2
+	wsOpClose           = 0x8
+	wsOpPing            = 0x9
+	wsOpPong            = 0xA
+	wsMaxControlPayload = 125
+	wsMaxPayload        = 2 << 20 // 2 MiB
+	wsDialTimeout       = 10 * time.Second
 )
 
 var (
-	ErrWSProtocol  = errors.New("p2p: websocket framing error")
-	wsSetupTimeout = wsDialTimeout
+	ErrWSProtocol         = errors.New("p2p: websocket framing error")
+	wsSetupTimeout        = wsDialTimeout
+	wsControlWriteTimeout = 5 * time.Second
 )
 
 type wsConn struct {
@@ -46,6 +48,7 @@ type wsConn struct {
 	client       bool
 	lastActivity atomic.Int64
 	readTimeout  atomic.Int64
+	closeSent    atomic.Bool
 }
 
 func newWSConn(conn net.Conn, br *bufio.Reader, client bool) *wsConn {
@@ -304,6 +307,9 @@ func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
 }
 
 func (c *wsConn) writeFrameContext(ctx context.Context, opcode byte, payload []byte) error {
+	if opcode&0x08 != 0 && len(payload) > wsMaxControlPayload {
+		return ErrWSProtocol
+	}
 	if len(payload) > wsMaxPayload {
 		return ErrOversizedFrame
 	}
@@ -312,6 +318,9 @@ func (c *wsConn) writeFrameContext(ctx context.Context, opcode byte, payload []b
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if opcode == wsOpClose && !c.closeSent.CompareAndSwap(false, true) {
+		return nil
 	}
 
 	var cancelled atomic.Bool
@@ -469,93 +478,11 @@ func (c *wsConn) ReadBinary() ([]byte, error) {
 		case wsOpBinary:
 			return data, nil
 		case wsOpPing:
-			pongCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = c.writeFrameContext(pongCtx, wsOpPong, data)
-			cancel()
+			_ = c.writeControlFrame(wsOpPong, data)
 		case wsOpPong:
 			continue
 		case wsOpClose:
 			return nil, io.EOF
-		default:
-			return nil, ErrWSProtocol
-		}
-	}
-}
-
-// ReadText reads one complete RFC 6455 text message (handling continuation
-// frames and control ping/pong frames) for text-based protocols such as Nostr.
-func (c *wsConn) ReadText() ([]byte, error) {
-	c.rmu.Lock()
-	defer c.rmu.Unlock()
-
-	var msg []byte
-	inFrag := false
-	for {
-		var hdr [2]byte
-		if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
-			return nil, err
-		}
-		fin := hdr[0]&0x80 != 0
-		op := hdr[0] & 0x0f
-		masked := hdr[1]&0x80 != 0
-		plen := uint64(hdr[1] & 0x7f)
-
-		switch plen {
-		case 126:
-			var ext [2]byte
-			if _, err := io.ReadFull(c.br, ext[:]); err != nil {
-				return nil, err
-			}
-			plen = uint64(binary.BigEndian.Uint16(ext[:]))
-		case 127:
-			var ext [8]byte
-			if _, err := io.ReadFull(c.br, ext[:]); err != nil {
-				return nil, err
-			}
-			plen = binary.BigEndian.Uint64(ext[:])
-		}
-		if plen > wsMaxPayload || uint64(len(msg))+plen > wsMaxPayload {
-			return nil, ErrOversizedFrame
-		}
-		var mask [4]byte
-		if masked {
-			if _, err := io.ReadFull(c.br, mask[:]); err != nil {
-				return nil, err
-			}
-		}
-		data := make([]byte, plen)
-		if _, err := io.ReadFull(c.br, data); err != nil {
-			return nil, err
-		}
-		if masked {
-			for i := range data {
-				data[i] ^= mask[i&3]
-			}
-		}
-		switch op {
-		case wsOpPing:
-			_ = c.writeFrame(wsOpPong, data)
-		case wsOpPong:
-			continue
-		case wsOpClose:
-			return nil, io.EOF
-		case wsOpText:
-			if inFrag {
-				return nil, ErrWSProtocol
-			}
-			if fin {
-				return data, nil
-			}
-			msg = append(msg[:0], data...)
-			inFrag = true
-		case wsOpCont:
-			if !inFrag {
-				return nil, ErrWSProtocol
-			}
-			msg = append(msg, data...)
-			if fin {
-				return msg, nil
-			}
 		default:
 			return nil, ErrWSProtocol
 		}
@@ -563,5 +490,6 @@ func (c *wsConn) ReadText() ([]byte, error) {
 }
 
 func (c *wsConn) Close() error {
+	c.closeSent.Store(true)
 	return c.conn.Close()
 }

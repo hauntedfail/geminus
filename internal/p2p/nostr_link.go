@@ -3,7 +3,10 @@ package p2p
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
@@ -21,6 +24,46 @@ var (
 	nostrReadyGrace = 150 * time.Millisecond
 )
 
+// redactRelayURL strips userinfo, query parameters, and fragments from a relay
+// URL so diagnostic errors never expose embedded credentials or tokens.
+func redactRelayURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<redacted-relay-url>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+type recoverablePublishRejectError interface {
+	error
+	RecoverablePublishReject() bool
+}
+
+func isRecoverablePublishReject(err error) bool {
+	var re recoverablePublishRejectError
+	return errors.As(err, &re) && re.RecoverablePublishReject()
+}
+
+type nostrPublishRejectedError struct {
+	relay   string
+	eventID string
+	reason  string
+}
+
+func (e *nostrPublishRejectedError) Error() string {
+	if e.reason != "" {
+		return fmt.Sprintf("p2p: nostr: relay %s rejected event %s (%s): %v", e.relay, e.eventID, e.reason, ErrBearerFailed)
+	}
+	return fmt.Sprintf("p2p: nostr: relay %s rejected event %s: %v", e.relay, e.eventID, ErrBearerFailed)
+}
+
+func (e *nostrPublishRejectedError) Unwrap() error { return ErrBearerFailed }
+
+func (e *nostrPublishRejectedError) RecoverablePublishReject() bool { return true }
+
 type nostrOKResult struct {
 	accepted bool
 	message  string
@@ -29,6 +72,7 @@ type nostrOKResult struct {
 
 type nostrRelayLink struct {
 	url       string
+	label     string
 	mu        sync.Mutex
 	ws        *wsConn
 	pendingOK map[string]chan nostrOKResult
@@ -37,8 +81,16 @@ type nostrRelayLink struct {
 func newNostrRelayLink(relayURL string) *nostrRelayLink {
 	return &nostrRelayLink{
 		url:       relayURL,
+		label:     redactRelayURL(relayURL),
 		pendingOK: make(map[string]chan nostrOKResult),
 	}
+}
+
+func (l *nostrRelayLink) labelText() string {
+	if l.label != "" {
+		return l.label
+	}
+	return redactRelayURL(l.url)
 }
 
 func (l *nostrRelayLink) currentWS() *wsConn {
@@ -62,7 +114,7 @@ func (l *nostrRelayLink) setWS(ws *wsConn) {
 	l.mu.Lock()
 	old := l.ws
 	if old != ws {
-		l.failPendingLocked(fmt.Errorf("p2p: nostr: relay %s connection reset: %w", l.url, ErrBearerFailed))
+		l.failPendingLocked(fmt.Errorf("p2p: nostr: relay %s connection reset: %w", l.labelText(), ErrBearerFailed))
 		l.ws = ws
 	}
 	l.mu.Unlock()
@@ -83,7 +135,7 @@ func (l *nostrRelayLink) clearWSIf(ws *wsConn) bool {
 		return false
 	}
 	l.ws = nil
-	l.failPendingLocked(fmt.Errorf("p2p: nostr: relay %s connection closed: %w", l.url, ErrBearerFailed))
+	l.failPendingLocked(fmt.Errorf("p2p: nostr: relay %s connection closed: %w", l.labelText(), ErrBearerFailed))
 	l.mu.Unlock()
 	_ = ws.Close()
 	return true
@@ -93,7 +145,7 @@ func (l *nostrRelayLink) registerOK(eventID string) (*wsConn, chan nostrOKResult
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.ws == nil {
-		return nil, nil, fmt.Errorf("p2p: nostr: relay %s not connected: %w", l.url, ErrBearerFailed)
+		return nil, nil, fmt.Errorf("p2p: nostr: relay %s not connected: %w", l.labelText(), ErrBearerFailed)
 	}
 	if l.pendingOK == nil {
 		l.pendingOK = make(map[string]chan nostrOKResult)
@@ -101,7 +153,7 @@ func (l *nostrRelayLink) registerOK(eventID string) (*wsConn, chan nostrOKResult
 	ch := make(chan nostrOKResult, 1)
 	if prev, exists := l.pendingOK[eventID]; exists {
 		select {
-		case prev <- nostrOKResult{err: fmt.Errorf("p2p: nostr: relay %s superseded event %s: %w", l.url, eventID, ErrBearerFailed)}:
+		case prev <- nostrOKResult{err: fmt.Errorf("p2p: nostr: relay %s superseded event %s: %w", l.labelText(), eventID, ErrBearerFailed)}:
 		default:
 		}
 	}
@@ -159,7 +211,7 @@ func (l *nostrRelayLink) publishEvent(
 	writeCancel()
 	if werr != nil {
 		l.clearWSIf(ws)
-		return fmt.Errorf("p2p: nostr: relay %s write event %s: %w", l.url, eventID, werr)
+		return fmt.Errorf("p2p: nostr: relay %s write event %s: %w", l.labelText(), eventID, werr)
 	}
 
 	ackTimer := time.NewTimer(ackTimeout)
@@ -171,14 +223,15 @@ func (l *nostrRelayLink) publishEvent(
 			return res.err
 		}
 		if !res.accepted {
-			if res.message != "" {
-				return fmt.Errorf("p2p: nostr: relay %s rejected event %s (%s): %w", l.url, eventID, res.message, ErrBearerFailed)
+			return &nostrPublishRejectedError{
+				relay:   l.labelText(),
+				eventID: eventID,
+				reason:  res.message,
 			}
-			return fmt.Errorf("p2p: nostr: relay %s rejected event %s: %w", l.url, eventID, ErrBearerFailed)
 		}
 		return nil
 	case <-ackTimer.C:
-		return fmt.Errorf("p2p: nostr: relay %s OK ack timeout for %s: %w", l.url, eventID, context.DeadlineExceeded)
+		return fmt.Errorf("p2p: nostr: relay %s OK ack timeout for %s: %w", l.labelText(), eventID, context.DeadlineExceeded)
 	case <-parentCtx.Done():
 		return parentCtx.Err()
 	}
@@ -238,19 +291,22 @@ func parseNostrClosed(msg []json.RawMessage) (subID, reason string, ok bool) {
 }
 
 func parseNostrOK(msg []json.RawMessage) (eventID string, accepted bool, reason string, ok bool) {
-	if len(msg) < 3 {
+	if len(msg) < 4 {
 		return "", false, "", false
 	}
-	if err := json.Unmarshal(msg[1], &eventID); err != nil || eventID == "" {
+	var eventIDPtr *string
+	if err := json.Unmarshal(msg[1], &eventIDPtr); err != nil || eventIDPtr == nil || *eventIDPtr == "" {
 		return "", false, "", false
 	}
-	if err := json.Unmarshal(msg[2], &accepted); err != nil {
+	var acceptedPtr *bool
+	if err := json.Unmarshal(msg[2], &acceptedPtr); err != nil || acceptedPtr == nil {
 		return "", false, "", false
 	}
-	if len(msg) >= 4 {
-		_ = json.Unmarshal(msg[3], &reason)
+	var reasonPtr *string
+	if err := json.Unmarshal(msg[3], &reasonPtr); err != nil || reasonPtr == nil {
+		return "", false, "", false
 	}
-	return eventID, accepted, reason, true
+	return *eventIDPtr, *acceptedPtr, *reasonPtr, true
 }
 
 func nostrEventHasPTag(tags [][]string, want string) bool {

@@ -3,7 +3,10 @@
 package p2p
 
 import (
+	"context"
+	"errors"
 	"io"
+	"net"
 	"os"
 	"strings"
 	"testing"
@@ -104,5 +107,79 @@ func TestNewTailscaleServerUserLogfWithAuthKeyEmitsToStderr(t *testing.T) {
 
 	if !strings.Contains(got, "https://login.tailscale.com/a/reauth") {
 		t.Fatalf("stderr missing auth message when AuthKey set: %q", got)
+	}
+}
+
+type fakeTSNetTCPListener struct {
+	gotNetwork string
+	gotAddr    string
+}
+
+func (f *fakeTSNetTCPListener) Listen(network, addr string) (net.Listener, error) {
+	f.gotNetwork = network
+	f.gotAddr = addr
+	return nil, nil
+}
+
+func TestResolveTSNetListenAddr(t *testing.T) {
+	valid := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "port_only", in: ":4433", want: ":4433"},
+		{name: "port_only_trimmed", in: " :8653 ", want: ":8653"},
+		{name: "ipv4_literal", in: "100.64.0.1:4433", want: "100.64.0.1:4433"},
+		{name: "ipv6_literal", in: "[fd7a:115c:a1e0::1]:4433", want: "[fd7a:115c:a1e0::1]:4433"},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveTSNetListenAddr(tc.in)
+			if err != nil {
+				t.Fatalf("resolveTSNetListenAddr(%q) error = %v", tc.in, err)
+			}
+			if got != tc.want {
+				t.Fatalf("resolveTSNetListenAddr(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			fake := &fakeTSNetTCPListener{}
+			if _, err := listenTSNetOnServer(fake, tc.in); err != nil {
+				t.Fatalf("listenTSNetOnServer(%q) error = %v", tc.in, err)
+			}
+			if fake.gotNetwork != "tcp" || fake.gotAddr != tc.want {
+				t.Fatalf("Listen called with (%q, %q), want (\"tcp\", %q)", fake.gotNetwork, fake.gotAddr, tc.want)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		in   string
+	}{
+		{name: "ts_hostname", in: "peer-a.ts.net:4433"},
+		{name: "localhost_name", in: "localhost:4433"},
+		{name: "missing_port", in: "100.64.0.1"},
+		{name: "empty_port_only", in: ":"},
+		{name: "empty_port_with_ip", in: "100.64.0.1:"},
+		{name: "empty", in: ""},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := resolveTSNetListenAddr(tc.in); !errors.Is(err, ErrInvalidTransport) {
+				t.Fatalf("resolveTSNetListenAddr(%q) = (%q, %v), want ErrInvalidTransport", tc.in, got, err)
+			}
+		})
+	}
+}
+
+func TestListenTailscaleTSNetRejectsNonIPHostname(t *testing.T) {
+	ctx := context.Background()
+	_, err := listenTailscaleTSNet(ctx, TransportSpec{
+		Driver:   "tailscale",
+		Mode:     "tsnet",
+		Addr:     "peer-a.ts.net:4433",
+		StateDir: t.TempDir(),
+	})
+	if !errors.Is(err, ErrInvalidTransport) {
+		t.Fatalf("expected ErrInvalidTransport for non-IP tsnet bind host, got %v", err)
 	}
 }
