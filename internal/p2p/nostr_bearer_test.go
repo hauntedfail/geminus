@@ -30,10 +30,17 @@ func TestNostrDialSessionRetriesUntilPeerSubscribes(t *testing.T) {
 	a, b := makeTestSlotPair(0xc1, 0xc2)
 	server, _ := p2pcrypto.GenerateIdentity()
 	client, _ := p2pcrypto.GenerateIdentity()
-	published := make(chan []byte, 16)
+	type publishedMsg struct {
+		relayIdx  int
+		raw       []byte
+		forwarded int
+	}
+	published := make(chan publishedMsg, 64)
 	var servers []*httptest.Server
 	var urls []string
-	for _, delay := range []time.Duration{40 * time.Millisecond, 300 * time.Millisecond} {
+	for idx, delay := range []time.Duration{40 * time.Millisecond, 300 * time.Millisecond} {
+		relayIdx := idx
+		delay := delay
 		r := newMockNostrRelay()
 		r.onREQ = func(_ *wsConn, _ string, pTag string, _ int) bool {
 			if pTag == nostrSlotTag(a) {
@@ -41,17 +48,20 @@ func TestNostrDialSessionRetriesUntilPeerSubscribes(t *testing.T) {
 			}
 			return true
 		}
-		r.onEVENT = func(_ *wsConn, ev nostrEvent, _ int) (bool, bool) {
+		r.afterEVENT = func(_ *wsConn, ev nostrEvent, _ int, forwarded int) {
 			if nostrEventHasPTag(ev.Tags, nostrSlotTag(a)) {
 				raw, err := base64.StdEncoding.DecodeString(ev.Content)
 				if err == nil && len(raw) >= nostrChunkHeaderBytes {
 					select {
-					case published <- append([]byte(nil), raw[nostrChunkHeaderBytes:]...):
+					case published <- publishedMsg{
+						relayIdx:  relayIdx,
+						raw:       append([]byte(nil), raw[nostrChunkHeaderBytes:]...),
+						forwarded: forwarded,
+					}:
 					default:
 					}
 				}
 			}
-			return true, true
 		}
 		srv := httptest.NewServer(r)
 		servers = append(servers, srv)
@@ -67,6 +77,18 @@ func TestNostrDialSessionRetriesUntilPeerSubscribes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer fc.Close()
+	// Ensure both relay links have completed initial subscription setup before
+	// publishing msg1 so slow CI scheduling does not skip a sibling relay.
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if fc.links[0].currentWS() != nil && fc.links[1].currentWS() != nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if fc.links[0].currentWS() == nil || fc.links[1].currentWS() == nil {
+		t.Fatal("initiator did not connect to both relays")
+	}
 	type dialResult struct {
 		ep  *Endpoint
 		err error
@@ -76,16 +98,22 @@ func TestNostrDialSessionRetriesUntilPeerSubscribes(t *testing.T) {
 		ep, err := DialSession(ctx, fc, client, server.Public(), p2pwire.ModeP2PPrivacyTier1, nil)
 		result <- dialResult{ep, err}
 	}()
-	// Both relays accepted the initial ephemeral msg1 before the peer subscribed.
+	// Wait until BOTH relays have fully processed and dropped the initial
+	// ephemeral msg1 (forwarded == 0) before the peer subscribes.
 	var first []byte
-	for range 2 {
+	seenRelay := [2]bool{}
+	for !(seenRelay[0] && seenRelay[1]) {
 		select {
-		case raw := <-published:
+		case ev := <-published:
+			if ev.forwarded != 0 {
+				t.Fatalf("unexpected subscriber before peer subscribed (forwarded=%d)", ev.forwarded)
+			}
 			if first == nil {
-				first = raw
-			} else if !bytes.Equal(first, raw) {
+				first = ev.raw
+			} else if !bytes.Equal(first, ev.raw) {
 				t.Fatal("different msg1 across relays")
 			}
+			seenRelay[ev.relayIdx] = true
 		case <-ctx.Done():
 			t.Fatal("initial msg1 not published to both relays")
 		}
@@ -109,13 +137,19 @@ func TestNostrDialSessionRetriesUntilPeerSubscribes(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("retry did not recover handshake")
 	}
-	select {
-	case retry := <-published:
-		if !bytes.Equal(first, retry) {
-			t.Fatal("retry changed Noise msg1")
+	deliveredRetry := false
+	for !deliveredRetry {
+		select {
+		case ev := <-published:
+			if !bytes.Equal(first, ev.raw) {
+				t.Fatal("retry changed Noise msg1")
+			}
+			if ev.forwarded > 0 {
+				deliveredRetry = true
+			}
+		case <-ctx.Done():
+			t.Fatal("missing msg1 retry")
 		}
-	case <-ctx.Done():
-		t.Fatal("missing msg1 retry")
 	}
 	if err := epClient.SendEncrypted(ctx, p2pwire.StreamInteractive, p2pcrypto.FrameKindData, []byte("after-stagger")); err != nil {
 		t.Fatal(err)
@@ -324,8 +358,9 @@ type mockNostrRelay struct {
 	seen     int
 	reqCount int
 
-	onREQ   func(ws *wsConn, subID, pTag string, reqNum int) (sendEOSE bool)
-	onEVENT func(ws *wsConn, ev nostrEvent, eventNum int) (sendDefaultOK bool, forward bool)
+	onREQ      func(ws *wsConn, subID, pTag string, reqNum int) (sendEOSE bool)
+	onEVENT    func(ws *wsConn, ev nostrEvent, eventNum int) (sendDefaultOK bool, forward bool)
+	afterEVENT func(ws *wsConn, ev nostrEvent, eventNum int, forwarded int)
 }
 
 func newMockNostrRelay() *mockNostrRelay {
@@ -468,6 +503,7 @@ func (m *mockNostrRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			m.seen++
 			evNum := m.seen
 			hook := m.onEVENT
+			afterHook := m.afterEVENT
 			m.mu.Unlock()
 
 			sendDefaultOK := true
@@ -480,6 +516,9 @@ func (m *mockNostrRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_ = ws.WriteText(okMsg)
 			}
 			if !forward {
+				if afterHook != nil {
+					afterHook(ws, ev, evNum, 0)
+				}
 				continue
 			}
 			m.mu.Lock()
@@ -499,6 +538,9 @@ func (m *mockNostrRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			for _, tgt := range targets {
 				out, _ := json.Marshal([]any{"EVENT", tgt.subID, ev})
 				_ = tgt.ws.WriteText(out)
+			}
+			if afterHook != nil {
+				afterHook(ws, ev, evNum, len(targets))
 			}
 		}
 	}
