@@ -46,16 +46,35 @@ func (e *Endpoint) SendEncrypted(ctx context.Context, streamClass, kind uint8, p
 // RecvEncrypted reads the next authenticated Layer 2 data frame, silently discarding
 // authenticated cover ticks after verifying their AEAD tag and replay sequence.
 func (e *Endpoint) RecvEncrypted(ctx context.Context) (*p2pcrypto.DecodedFrame, error) {
+	return e.recvEncrypted(ctx, 0)
+}
+
+// RecvEncryptedWithIdleTimeout reads the next authenticated Layer 2 data frame,
+// resetting a per-frame idle deadline of idleTimeout whenever an authenticated
+// frame (including FrameKindCover keepalive ticks) arrives.
+func (e *Endpoint) RecvEncryptedWithIdleTimeout(ctx context.Context, idleTimeout time.Duration) (*p2pcrypto.DecodedFrame, error) {
+	return e.recvEncrypted(ctx, idleTimeout)
+}
+
+func (e *Endpoint) recvEncrypted(ctx context.Context, idleTimeout time.Duration) (*p2pcrypto.DecodedFrame, error) {
 	dg, isDG := e.Bearer.(DatagramSessionBearer)
 	toleratesStale := bearerToleratesStaleFrames(e.Bearer)
 	for {
+		frameCtx := ctx
+		var frameCancel context.CancelFunc
+		if idleTimeout > 0 {
+			frameCtx, frameCancel = context.WithTimeout(ctx, idleTimeout)
+		}
 		var raw []byte
 		var peerSrc any
 		var err error
 		if isDG {
-			raw, peerSrc, err = dg.RecvFrameWithSource(ctx)
+			raw, peerSrc, err = dg.RecvFrameWithSource(frameCtx)
 		} else {
-			raw, err = e.Bearer.RecvFrame(ctx)
+			raw, err = e.Bearer.RecvFrame(frameCtx)
+		}
+		if frameCancel != nil {
+			frameCancel()
 		}
 		if err != nil {
 			_ = e.Policy.ApplyAutomatic(p2pwire.EventNetworkDrop)

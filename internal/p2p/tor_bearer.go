@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,10 +17,12 @@ import (
 var timeZero time.Time
 
 const (
-	socks5Version    = 0x05
-	socks5NoAuth     = 0x00
-	socks5CmdConnect = 0x01
-	socks5AtypDomain = 0x03
+	socks5Version            = 0x05
+	socks5NoAuth             = 0x00
+	socks5CmdConnect         = 0x01
+	socks5AtypDomain         = 0x03
+	streamRecvQueueLen       = 256
+	streamTCPKeepAlivePeriod = 30 * time.Second
 )
 
 var (
@@ -31,13 +32,16 @@ var (
 
 // SOCKS5FrameConn implements Tier 2 High-Anonymity transport over a Tor v3
 // Onion Service (or Nym SOCKS5) proxy using strict remote hostname resolution
-// (ATYP=0x03) so ZERO local DNS queries ever occur (IF-9).
+// (ATYP=0x03) so ZERO local DNS queries ever occur (IF-9). It is also used
+// to frame stream-oriented Layer 1 bearers (such as Tailscale tsnet/system).
 type SOCKS5FrameConn struct {
-	conn   net.Conn
-	kind   string
-	rmu    sync.Mutex
-	wmu    sync.Mutex
-	closed atomic.Bool
+	conn      net.Conn
+	kind      string
+	wmu       sync.Mutex
+	closed    atomic.Bool
+	closeCh   chan struct{}
+	closeOnce sync.Once
+	inFrames  chan []byte
 }
 
 // ValidateOnionTarget enforces that target is a Tor v3 "<56-base32>.onion:<port>"
@@ -137,7 +141,7 @@ func DialSOCKS5(ctx context.Context, proxyAddr, targetHostPort string) (*SOCKS5F
 		_ = conn.Close()
 		return nil, ErrSOCKS5Handshake
 	}
-	return &SOCKS5FrameConn{conn: conn}, nil
+	return newStreamFrameConn(conn, "tor-socks5"), nil
 }
 
 // WrapStreamFrameConn wraps a plain accepted TCP stream (e.g., behind a local
@@ -149,10 +153,51 @@ func WrapStreamFrameConn(conn net.Conn) *SOCKS5FrameConn {
 // WrapNamedStreamFrameConn wraps a stream net.Conn as a length-prefixed
 // FrameConn with an explicit bearer label (for example, "tailscale-tsnet").
 func WrapNamedStreamFrameConn(conn net.Conn, kind string) *SOCKS5FrameConn {
+	return newStreamFrameConn(conn, kind)
+}
+
+func newStreamFrameConn(conn net.Conn, kind string) *SOCKS5FrameConn {
 	if strings.TrimSpace(kind) == "" {
 		kind = "stream"
 	}
-	return &SOCKS5FrameConn{conn: conn, kind: kind}
+	if ka, ok := conn.(interface {
+		SetKeepAlive(bool) error
+		SetKeepAlivePeriod(time.Duration) error
+	}); ok {
+		_ = ka.SetKeepAlive(true)
+		_ = ka.SetKeepAlivePeriod(streamTCPKeepAlivePeriod)
+	}
+	s := &SOCKS5FrameConn{
+		conn:     conn,
+		kind:     kind,
+		closeCh:  make(chan struct{}),
+		inFrames: make(chan []byte, streamRecvQueueLen),
+	}
+	go s.readLoop()
+	return s
+}
+
+func (s *SOCKS5FrameConn) readLoop() {
+	defer func() { _ = s.Close() }()
+	var hdr [4]byte
+	for {
+		if _, err := io.ReadFull(s.conn, hdr[:]); err != nil {
+			return
+		}
+		n := binary.BigEndian.Uint32(hdr[:])
+		if n == 0 || n > MaxWireFrameBytes {
+			return
+		}
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(s.conn, buf); err != nil {
+			return
+		}
+		select {
+		case s.inFrames <- buf:
+		case <-s.closeCh:
+			return
+		}
+	}
 }
 
 func (s *SOCKS5FrameConn) Kind() string {
@@ -169,58 +214,87 @@ func (s *SOCKS5FrameConn) SendFrame(ctx context.Context, frame []byte) error {
 	if len(frame) == 0 || len(frame) > MaxWireFrameBytes {
 		return ErrOversizedFrame
 	}
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	if dl, ok := ctx.Deadline(); ok {
-		_ = s.conn.SetWriteDeadline(dl)
-		defer func() { _ = s.conn.SetWriteDeadline(timeZero) }()
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(frame)))
-	if _, err := s.conn.Write(hdr[:]); err != nil {
-		if !errors.Is(err, os.ErrDeadlineExceeded) {
-			s.closed.Store(true)
-		}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, err := s.conn.Write(frame); err != nil {
-		if !errors.Is(err, os.ErrDeadlineExceeded) {
-			s.closed.Store(true)
+	buf := make([]byte, 4+len(frame))
+	binary.BigEndian.PutUint32(buf[:4], uint32(len(frame)))
+	copy(buf[4:], frame)
+
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	hasDeadline := false
+	if dl, ok := ctx.Deadline(); ok {
+		hasDeadline = true
+		_ = s.conn.SetWriteDeadline(dl)
+	}
+	var stopCancel func() bool
+	if ctx.Done() != nil {
+		stopCancel = context.AfterFunc(ctx, func() {
+			_ = s.conn.SetWriteDeadline(time.Now())
+		})
+	}
+	_, err := s.conn.Write(buf)
+	if stopCancel != nil {
+		stopCancel()
+	}
+	if hasDeadline || ctx.Done() != nil {
+		_ = s.conn.SetWriteDeadline(timeZero)
+	}
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			_ = s.Close()
+			return ctxErr
 		}
+		if s.closed.Load() {
+			return ErrClosed
+		}
+		_ = s.Close()
 		return err
 	}
 	return nil
 }
 
 func (s *SOCKS5FrameConn) RecvFrame(ctx context.Context) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.inFrames == nil {
+		if s.closed.Load() {
+			return nil, ErrClosed
+		}
+		return nil, ErrClosed
+	}
+	select {
+	case b := <-s.inFrames:
+		return b, nil
+	default:
+	}
 	if s.closed.Load() {
 		return nil, ErrClosed
 	}
-	s.rmu.Lock()
-	defer s.rmu.Unlock()
-	if dl, ok := ctx.Deadline(); ok {
-		_ = s.conn.SetReadDeadline(dl)
-		defer func() { _ = s.conn.SetReadDeadline(timeZero) }()
-	}
-	var hdr [4]byte
-	if _, err := io.ReadFull(s.conn, hdr[:]); err != nil {
-		if !errors.Is(err, os.ErrDeadlineExceeded) {
-			s.closed.Store(true)
+	select {
+	case b := <-s.inFrames:
+		return b, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-s.closeCh:
+		select {
+		case b := <-s.inFrames:
+			return b, nil
+		default:
+			return nil, ErrClosed
 		}
-		return nil, err
 	}
-	n := binary.BigEndian.Uint32(hdr[:])
-	if n == 0 || n > MaxWireFrameBytes {
-		return nil, ErrOversizedFrame
-	}
-	buf := make([]byte, n)
-	if _, err := io.ReadFull(s.conn, buf); err != nil {
-		if !errors.Is(err, os.ErrDeadlineExceeded) {
-			s.closed.Store(true)
-		}
-		return nil, err
-	}
-	return buf, nil
 }
 
 func (s *SOCKS5FrameConn) IsClosed() bool {
@@ -228,6 +302,17 @@ func (s *SOCKS5FrameConn) IsClosed() bool {
 }
 
 func (s *SOCKS5FrameConn) Close() error {
-	s.closed.Store(true)
-	return s.conn.Close()
+	if s.closed.Swap(true) {
+		return nil
+	}
+	var err error
+	s.closeOnce.Do(func() {
+		if s.closeCh != nil {
+			close(s.closeCh)
+		}
+		if s.conn != nil {
+			err = s.conn.Close()
+		}
+	})
+	return err
 }

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/hauntedfail/geminus/internal/honcho"
+	"github.com/hauntedfail/geminus/internal/p2p"
 	"github.com/hauntedfail/geminus/internal/profile"
 	"github.com/hauntedfail/geminus/internal/tui"
 	"github.com/hauntedfail/geminus/internal/updates"
@@ -235,6 +236,7 @@ type App struct {
 
 // Run is the geminus command. It returns the process exit code.
 func Run(ctx context.Context, args []string, in io.Reader, out, errw io.Writer) int {
+	defer func() { _ = p2p.CloseTSNetClients() }()
 	if hasP2PFlag(args) {
 		return runP2PChat(ctx, args, in, out, errw)
 	}

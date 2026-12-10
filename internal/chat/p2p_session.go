@@ -182,6 +182,7 @@ func p2pTierLabel(mode p2pwire.TransportMode) string {
 // It NEVER loads Honcho profiles, NEVER initializes honcho.Client, NEVER runs
 // auto-updates/OTA, and NEVER makes third-party network calls (IF-5 / IF-9).
 func runP2PChat(ctx context.Context, args []string, in io.Reader, out, errw io.Writer) int {
+	defer func() { _ = p2p.CloseTSNetClients() }()
 	cfg, err := parseP2PConfig(args, errw)
 	if err != nil {
 		return 2

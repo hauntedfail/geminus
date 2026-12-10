@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hauntedfail/geminus/internal/p2p"
 	"github.com/hauntedfail/geminus/internal/p2pwire"
 	"github.com/hauntedfail/geminus/internal/version"
 )
@@ -166,6 +167,10 @@ func runP2PLive(
 		return 0, "", false
 	}
 	defer stop()
+	restoreTSLog := p2p.SetTSNetUserLogSink(func(msg string) {
+		pr.line(pr.dim("tsnet: " + sanitize(msg)))
+	})
+	defer restoreTSLog()
 	return runP2PLiveLoop(runCtx, conn, ownerPriv, cfg, tier, store, ota, lv, pr, lines)
 }
 

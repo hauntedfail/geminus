@@ -488,3 +488,255 @@ func TestUDPReassemblyBoundedUnderFlood(t *testing.T) {
 	}
 	_ = hex.EncodeToString(intro[:])
 }
+
+func TestStreamFrameConnDetectsIdleCloseAndPreservesConnOnRecvTimeout(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer func() {
+		_ = c1.Close()
+		_ = c2.Close()
+	}()
+
+	fc1 := WrapNamedStreamFrameConn(c1, "tailscale-system")
+	fc2 := WrapNamedStreamFrameConn(c2, "tailscale-system")
+	defer func() {
+		_ = fc1.Close()
+		_ = fc2.Close()
+	}()
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	_, err := fc1.RecvFrame(shortCtx)
+	shortCancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RecvFrame timeout err = %v, want context.DeadlineExceeded", err)
+	}
+	if fc1.IsClosed() {
+		t.Fatal("SOCKS5FrameConn closed after RecvFrame timeout")
+	}
+
+	want := []byte("STREAM_ALIVE_AFTER_TIMEOUT")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := fc2.SendFrame(ctx, want); err != nil {
+		t.Fatalf("fc2.SendFrame: %v", err)
+	}
+	got, err := fc1.RecvFrame(ctx)
+	if err != nil {
+		t.Fatalf("fc1.RecvFrame after timeout: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+
+	// Closing peer side while idle must flip fc1.IsClosed() via background readLoop.
+	_ = fc2.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !fc1.IsClosed() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !fc1.IsClosed() {
+		t.Fatal("expected fc1.IsClosed() to flip true promptly on peer EOF")
+	}
+}
+
+func TestServeMultiListenersStreamSurvivesBeyondConnTimeout(t *testing.T) {
+	idClient, _ := p2pcrypto.GenerateIdentity()
+	idPeer, _ := p2pcrypto.GenerateIdentity()
+	ownerPub, ownerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const connTimeout = 150 * time.Millisecond
+	var nodeOut syncBuffer
+	nodeDone := make(chan error, 1)
+	go func() {
+		nodeDone <- ServeMultiListeners(
+			ctx,
+			[]TransportSpec{{Driver: "tailscale", Mode: "system", Addr: "127.0.0.1:0"}},
+			idPeer, []p2pcrypto.PeerPublic{idClient.Public()},
+			p2pwire.ModeP2PPrivacyTier1, nil, []ed25519.PublicKey{ownerPub},
+			false, connTimeout,
+			func(_ context.Context, p p2pwire.PromptEnvelope, emit func(string), _ AskCallback) (string, error) {
+				// Simulate an agent turn taking longer than connTimeout.
+				time.Sleep(260 * time.Millisecond)
+				out := "LONG:" + p.Payload
+				emit(out)
+				return out, nil
+			},
+			&nodeOut,
+		)
+	}()
+
+	var tsAddr string
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, line := range strings.Split(nodeOut.String(), "\n") {
+			if strings.HasPrefix(line, "READY TAILSCALE-SYSTEM ") {
+				tsAddr = strings.TrimSpace(strings.TrimPrefix(line, "READY TAILSCALE-SYSTEM "))
+				break
+			}
+		}
+		if tsAddr != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if tsAddr == "" {
+		t.Fatalf("missing READY TAILSCALE-SYSTEM line: %q", nodeOut.String())
+	}
+
+	// Unauthenticated stalled client must still be evicted by connTimeout.
+	stalled, err := net.DialTimeout("tcp", tsAddr, time.Second)
+	if err != nil {
+		t.Fatalf("dial stalled: %v", err)
+	}
+	defer func() { _ = stalled.Close() }()
+	_ = stalled.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var probe [1]byte
+	if _, rerr := stalled.Read(probe[:]); rerr == nil {
+		t.Fatal("expected stalled unauthenticated connection to be closed by connTimeout")
+	}
+
+	// Authenticated client remains idle > connTimeout, runs a turn > connTimeout,
+	// then runs a second turn on the exact same connection.
+	fc, _, err := DialTransport(ctx, TransportSpec{Driver: "tailscale", Mode: "system", Addr: tsAddr}, DialContext{
+		LocalID: idClient, RemotePub: idPeer.Public(),
+	})
+	if err != nil {
+		t.Fatalf("dial transport: %v", err)
+	}
+	defer func() { _ = fc.Close() }()
+	ep, err := DialSession(ctx, fc, idClient, idPeer.Public(), p2pwire.ModeP2PPrivacyTier1, nil)
+	if err != nil {
+		t.Fatalf("DialSession: %v", err)
+	}
+
+	time.Sleep(260 * time.Millisecond)
+	got1, err := ep.SendPromptAndRecv(ctx, ownerPriv, p2pwire.PromptEnvelope{
+		SessionID: "long-turn-sess", TurnNonce: "t1", Runtime: "hermes", CWD: ".", Payload: "one", Timestamp: time.Now().Unix(),
+	}, nil)
+	if err != nil || got1 != "LONG:one" {
+		t.Fatalf("turn 1 = (%q, %v), want LONG:one", got1, err)
+	}
+	got2, err := ep.SendPromptAndRecv(ctx, ownerPriv, p2pwire.PromptEnvelope{
+		SessionID: "long-turn-sess", TurnNonce: "t2", Runtime: "hermes", CWD: ".", Payload: "two", Timestamp: time.Now().Unix(),
+	}, nil)
+	if err != nil || got2 != "LONG:two" {
+		t.Fatalf("turn 2 = (%q, %v), want LONG:two", got2, err)
+	}
+
+	cancel()
+	if err := <-nodeDone; err != nil {
+		t.Fatalf("ServeMultiListeners exit err = %v", err)
+	}
+}
+
+func TestServeMultiListenersStreamIdleReapedUnlessKeepaliveReceived(t *testing.T) {
+	origIdle := defaultStreamIdleTimeout
+	defaultStreamIdleTimeout = 180 * time.Millisecond
+	t.Cleanup(func() { defaultStreamIdleTimeout = origIdle })
+
+	idClient, _ := p2pcrypto.GenerateIdentity()
+	idPeer, _ := p2pcrypto.GenerateIdentity()
+	ownerPub, ownerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var nodeOut syncBuffer
+	nodeDone := make(chan error, 1)
+	go func() {
+		nodeDone <- ServeMultiListeners(
+			ctx,
+			[]TransportSpec{{Driver: "tailscale", Mode: "system", Addr: "127.0.0.1:0"}},
+			idPeer, []p2pcrypto.PeerPublic{idClient.Public()},
+			p2pwire.ModeP2PPrivacyTier1, nil, []ed25519.PublicKey{ownerPub},
+			false, 500*time.Millisecond,
+			func(_ context.Context, p p2pwire.PromptEnvelope, emit func(string), _ AskCallback) (string, error) {
+				out := "KEEPALIVE_OK:" + p.Payload
+				emit(out)
+				return out, nil
+			},
+			&nodeOut,
+		)
+	}()
+
+	var tsAddr string
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, line := range strings.Split(nodeOut.String(), "\n") {
+			if strings.HasPrefix(line, "READY TAILSCALE-SYSTEM ") {
+				tsAddr = strings.TrimSpace(strings.TrimPrefix(line, "READY TAILSCALE-SYSTEM "))
+				break
+			}
+		}
+		if tsAddr != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if tsAddr == "" {
+		t.Fatalf("missing READY TAILSCALE-SYSTEM line: %q", nodeOut.String())
+	}
+
+	// Client A sends periodic cover keepalives past defaultStreamIdleTimeout.
+	fcA, _, err := DialTransport(ctx, TransportSpec{Driver: "tailscale", Mode: "system", Addr: tsAddr}, DialContext{
+		LocalID: idClient, RemotePub: idPeer.Public(),
+	})
+	if err != nil {
+		t.Fatalf("dial A: %v", err)
+	}
+	defer func() { _ = fcA.Close() }()
+	epA, err := DialSession(ctx, fcA, idClient, idPeer.Public(), p2pwire.ModeP2PPrivacyTier1, nil)
+	if err != nil {
+		t.Fatalf("DialSession A: %v", err)
+	}
+
+	// Client B connects and goes completely silent.
+	fcB, _, err := DialTransport(ctx, TransportSpec{Driver: "tailscale", Mode: "system", Addr: tsAddr}, DialContext{
+		LocalID: idClient, RemotePub: idPeer.Public(),
+	})
+	if err != nil {
+		t.Fatalf("dial B: %v", err)
+	}
+	defer func() { _ = fcB.Close() }()
+	if _, err := DialSession(ctx, fcB, idClient, idPeer.Public(), p2pwire.ModeP2PPrivacyTier1, nil); err != nil {
+		t.Fatalf("DialSession B: %v", err)
+	}
+
+	// Keep A alive with cover ticks for ~350ms (> 180ms idleTimeout).
+	for i := 0; i < 7; i++ {
+		time.Sleep(50 * time.Millisecond)
+		if err := epA.SendEncrypted(ctx, p2pwire.StreamInteractive, p2pcrypto.FrameKindCover, nil); err != nil {
+			t.Fatalf("cover tick %d failed: %v", i, err)
+		}
+	}
+
+	// Silent client B must have been reaped by idleTimeout.
+	reapDeadline := time.Now().Add(time.Second)
+	for time.Now().Before(reapDeadline) && !IsBearerClosed(fcB) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !IsBearerClosed(fcB) {
+		t.Fatal("expected silent stream client B to be closed by idleTimeout")
+	}
+
+	// Keepalive-maintained client A must still execute turns normally.
+	got, err := epA.SendPromptAndRecv(ctx, ownerPriv, p2pwire.PromptEnvelope{
+		SessionID: "ka-sess", TurnNonce: "ka-1", Runtime: "hermes", CWD: ".", Payload: "ping", Timestamp: time.Now().Unix(),
+	}, nil)
+	if err != nil || got != "KEEPALIVE_OK:ping" {
+		t.Fatalf("client A after keepalives = (%q, %v), want KEEPALIVE_OK:ping", got, err)
+	}
+
+	cancel()
+	if err := <-nodeDone; err != nil {
+		t.Fatalf("ServeMultiListeners exit err = %v", err)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"go/parser"
 	"go/token"
+	"net"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -449,5 +450,265 @@ func TestP2PReconnectZeroHonchoOrOTAImports(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestP2PConnectorStreamIdleDropReconnectsTransparently(t *testing.T) {
+	_, clientID, peerID, ownerPub, clientKeyPath, peerPubPath, ownerKeyPath := setupP2PTestKeys(t)
+	ownerPriv, err := p2p.LoadOwnerPrivateKey(ownerKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	acceptedConns := make(chan net.Conn, 4)
+	go func() {
+		for {
+			raw, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			acceptedConns <- raw
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				fc := p2p.WrapNamedStreamFrameConn(c, "tailscale-system")
+				ep, aerr := p2p.AcceptSession(ctx, fc, peerID, []p2pcrypto.PeerPublic{clientID.Public()}, p2pwire.ModeP2PPrivacyTier1, nil)
+				if aerr != nil {
+					return
+				}
+				for ctx.Err() == nil {
+					if serr := ep.ServeOneTurn(ctx, []ed25519.PublicKey{ownerPub}, time.Millisecond, false,
+						func(_ context.Context, p p2pwire.PromptEnvelope, _ func(string)) (string, error) {
+							return "STREAM_OK:" + p.Payload, nil
+						}); serr != nil {
+						return
+					}
+				}
+			}(raw)
+		}
+	}()
+
+	spec := p2p.TransportSpec{Driver: "tailscale", Tier: 1, Mode: "system", Addr: ln.Addr().String()}
+	cfg := p2pConfig{
+		enabled:       true,
+		tier:          1,
+		identity:      clientKeyPath,
+		peerPub:       peerPubPath,
+		ownerKey:      ownerKeyPath,
+		transportName: "tailscale",
+		transportSpec: &spec,
+		transports:    map[string]p2p.TransportSpec{"tailscale": spec},
+		runtime:       "hermes",
+		cwd:           ".",
+		timeout:       5 * time.Second,
+		turnTimeout:   5 * time.Second,
+	}
+
+	bearer, err := dialP2PBearer(ctx, cfg, clientID, peerID.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := p2p.DialSession(ctx, bearer, clientID, peerID.Public(), p2pwire.ModeP2PPrivacyTier1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := newP2PConnector(ctx, cfg, clientID, peerID.Public(), p2pwire.ModeP2PPrivacyTier1, nil, ep)
+	defer conn.Close()
+
+	srvConn1 := <-acceptedConns
+
+	got1, err := conn.SendTurn(ctx, ownerPriv, p2pwire.PromptEnvelope{
+		SessionID: "stream-idle", TurnNonce: "n1", Runtime: "hermes", CWD: ".", Payload: "first", Timestamp: time.Now().Unix(),
+	}, nil, nil, nil)
+	if err != nil || got1 != "STREAM_OK:first" {
+		t.Fatalf("turn 1 = (%q, %v), want STREAM_OK:first", got1, err)
+	}
+
+	// Simulate server-side idle close; client must detect it immediately while idle.
+	_ = srvConn1.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !conn.IsClosed() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !conn.IsClosed() {
+		t.Fatal("expected stream bearer to report closed promptly on idle server EOF")
+	}
+
+	got2, err := conn.SendTurn(ctx, ownerPriv, p2pwire.PromptEnvelope{
+		SessionID: "stream-idle", TurnNonce: "n2", Runtime: "hermes", CWD: ".", Payload: "second", Timestamp: time.Now().Unix(),
+	}, nil, nil, nil)
+	if err != nil || got2 != "STREAM_OK:second" {
+		t.Fatalf("turn 2 after idle stream drop = (%q, %v), want STREAM_OK:second", got2, err)
+	}
+	if conn.ReconnectCount() != 1 {
+		t.Fatalf("ReconnectCount() = %d, want 1", conn.ReconnectCount())
+	}
+}
+
+type countingStreamFrameConn struct {
+	p2p.FrameConn
+	kind string
+	sent *atomic.Int32
+}
+
+func (c *countingStreamFrameConn) Kind() string   { return c.kind }
+func (c *countingStreamFrameConn) IsClosed() bool { return p2p.IsBearerClosed(c.FrameConn) }
+func (c *countingStreamFrameConn) SendFrame(ctx context.Context, frame []byte) error {
+	c.sent.Add(1)
+	return c.FrameConn.SendFrame(ctx, frame)
+}
+
+func TestP2PConnectorStreamKeepaliveKeepsAliveAndDetectsDeadSocket(t *testing.T) {
+	origInterval := p2pStreamKeepaliveInterval
+	origWriteTimeout := p2pStreamKeepaliveWriteTimeout
+	p2pStreamKeepaliveInterval = 25 * time.Millisecond
+	p2pStreamKeepaliveWriteTimeout = 200 * time.Millisecond
+	t.Cleanup(func() {
+		p2pStreamKeepaliveInterval = origInterval
+		p2pStreamKeepaliveWriteTimeout = origWriteTimeout
+	})
+
+	_, clientID, peerID, ownerPub, clientKeyPath, peerPubPath, ownerKeyPath := setupP2PTestKeys(t)
+	_ = ownerPub
+	_, err := p2p.LoadOwnerPrivateKey(ownerKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cClient, cPeer := net.Pipe()
+	defer func() {
+		_ = cClient.Close()
+		_ = cPeer.Close()
+	}()
+
+	var sentCount atomic.Int32
+	clientFC := &countingStreamFrameConn{
+		FrameConn: p2p.WrapNamedStreamFrameConn(cClient, "tailscale-tsnet"),
+		kind:      "tailscale-tsnet",
+		sent:      &sentCount,
+	}
+	peerFC := p2p.WrapNamedStreamFrameConn(cPeer, "tailscale-tsnet")
+
+	peerEPCh := make(chan *p2p.Endpoint, 1)
+	go func() {
+		ep, aerr := p2p.AcceptSession(ctx, peerFC, peerID, []p2pcrypto.PeerPublic{clientID.Public()}, p2pwire.ModeP2PPrivacyTier1, nil)
+		if aerr == nil {
+			peerEPCh <- ep
+		}
+	}()
+
+	clientEP, err := p2p.DialSession(ctx, clientFC, clientID, peerID.Public(), p2pwire.ModeP2PPrivacyTier1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerEP := <-peerEPCh
+
+	// Drain cover frames on peer side until we deliberately close the peer socket.
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		for {
+			if _, rerr := peerEP.RecvEncrypted(ctx); rerr != nil {
+				return
+			}
+		}
+	}()
+
+	tsSpec := p2p.TransportSpec{Driver: "tailscale", Mode: "tsnet", Addr: "peer-a:8653"}
+	cfg := p2pConfig{
+		enabled:       true,
+		tier:          1,
+		identity:      clientKeyPath,
+		peerPub:       peerPubPath,
+		ownerKey:      ownerKeyPath,
+		transportName: "tailscale",
+		transportSpec: &tsSpec,
+		cover:         false,
+		timeout:       2 * time.Second,
+	}
+	conn := newP2PConnector(ctx, cfg, clientID, peerID.Public(), p2pwire.ModeP2PPrivacyTier1, nil, clientEP)
+	defer conn.Close()
+
+	conn.mu.Lock()
+	hasCoverLoop := conn.coverCancel != nil
+	conn.mu.Unlock()
+	if !hasCoverLoop {
+		t.Fatal("expected stream keepalive loop to start for tailscale-tsnet even when cover=false")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sentCount.Load() < 3 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if sentCount.Load() < 3 {
+		t.Fatalf("expected >= 3 stream keepalive frames, got %d", sentCount.Load())
+	}
+
+	// Closing peer socket should cause keepalive/readLoop to close bearer promptly.
+	_ = peerFC.Close()
+	<-drainDone
+	closeDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(closeDeadline) && !conn.IsClosed() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !conn.IsClosed() {
+		t.Fatal("expected stream keepalive failure / EOF to mark bearer closed")
+	}
+}
+
+func TestReconnectDialTimeoutForTSNet(t *testing.T) {
+	tsnetDefault := p2p.TransportSpec{Driver: "tailscale", Addr: "peer:8653"}
+	tsnetExplicit := p2p.TransportSpec{Driver: "tailscale", Mode: "TSNET", Addr: "peer:8653"}
+	tsSystem := p2p.TransportSpec{Driver: "tailscale", Mode: "system", Addr: "127.0.0.1:8653"}
+	relaySpec := p2p.TransportSpec{Driver: "relay", URL: "wss://example/relay"}
+
+	cases := []struct {
+		name string
+		cfg  p2pConfig
+		want time.Duration
+	}{
+		{
+			name: "tsnet_default_mode_60s_caps_at_45s",
+			cfg:  p2pConfig{timeout: 60 * time.Second, transportSpec: &tsnetDefault},
+			want: 45 * time.Second,
+		},
+		{
+			name: "tsnet_explicit_mode_0_uses_45s",
+			cfg:  p2pConfig{timeout: 0, transportSpec: &tsnetExplicit},
+			want: 45 * time.Second,
+		},
+		{
+			name: "tsnet_smaller_timeout_respected",
+			cfg:  p2pConfig{timeout: 5 * time.Second, transportSpec: &tsnetExplicit},
+			want: 5 * time.Second,
+		},
+		{
+			name: "tailscale_system_caps_at_15s",
+			cfg:  p2pConfig{timeout: 60 * time.Second, transportSpec: &tsSystem},
+			want: 15 * time.Second,
+		},
+		{
+			name: "relay_caps_at_15s",
+			cfg:  p2pConfig{timeout: 60 * time.Second, transportSpec: &relaySpec},
+			want: 15 * time.Second,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := reconnectDialTimeout(tc.cfg); got != tc.want {
+				t.Fatalf("reconnectDialTimeout = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

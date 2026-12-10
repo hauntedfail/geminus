@@ -8,7 +8,9 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -181,5 +183,252 @@ func TestListenTailscaleTSNetRejectsNonIPHostname(t *testing.T) {
 	})
 	if !errors.Is(err, ErrInvalidTransport) {
 		t.Fatalf("expected ErrInvalidTransport for non-IP tsnet bind host, got %v", err)
+	}
+}
+
+type fakeTSNetClientInstance struct {
+	spec      TransportSpec
+	ephemeral bool
+	upErr     error
+	upCalls   atomic.Int32
+	dialCalls atomic.Int32
+	closed    atomic.Bool
+}
+
+func (f *fakeTSNetClientInstance) Up(context.Context) error {
+	f.upCalls.Add(1)
+	return f.upErr
+}
+
+func (f *fakeTSNetClientInstance) Dial(context.Context, string, string) (net.Conn, error) {
+	f.dialCalls.Add(1)
+	c1, c2 := net.Pipe()
+	_ = c2.Close()
+	return c1, nil
+}
+
+func (f *fakeTSNetClientInstance) Close() error {
+	f.closed.Store(true)
+	return nil
+}
+
+func TestTSNetClientPoolReusesServerAcrossReconnectsAndClosesOnCleanup(t *testing.T) {
+	_ = CloseTSNetClients()
+	origFactory := newTSNetClientInstance
+	t.Cleanup(func() {
+		_ = CloseTSNetClients()
+		newTSNetClientInstance = origFactory
+	})
+
+	var created []*fakeTSNetClientInstance
+	newTSNetClientInstance = func(spec TransportSpec, defaultHostname string, ephemeral bool) tsnetClientInstance {
+		inst := &fakeTSNetClientInstance{spec: spec, ephemeral: ephemeral}
+		created = append(created, inst)
+		return inst
+	}
+
+	stateDir := filepath.Join(t.TempDir(), "client-state")
+	spec := TransportSpec{
+		Driver:   "tailscale",
+		Mode:     "tsnet",
+		Hostname: "chrome-client",
+		StateDir: stateDir,
+		Addr:     "peer-a:8653",
+	}
+
+	ctx := context.Background()
+	fc1, err := dialTailscaleTSNet(ctx, spec)
+	if err != nil {
+		t.Fatalf("first dial: %v", err)
+	}
+	if fc1.Kind() != "tailscale-tsnet" {
+		t.Fatalf("fc1.Kind() = %q, want tailscale-tsnet", fc1.Kind())
+	}
+	_ = fc1.Close()
+
+	if len(created) != 1 || created[0].closed.Load() {
+		t.Fatalf("expected pooled tsnet instance to remain open after FrameConn.Close(), created=%d", len(created))
+	}
+
+	fc2, err := dialTailscaleTSNet(ctx, spec)
+	if err != nil {
+		t.Fatalf("second dial: %v", err)
+	}
+	_ = fc2.Close()
+
+	if len(created) != 1 {
+		t.Fatalf("expected 1 pooled tsnet instance across reconnects, got %d", len(created))
+	}
+	if created[0].upCalls.Load() != 1 {
+		t.Fatalf("Up() called %d times, want 1", created[0].upCalls.Load())
+	}
+	if created[0].dialCalls.Load() != 2 {
+		t.Fatalf("Dial() called %d times, want 2", created[0].dialCalls.Load())
+	}
+
+	if err := CloseTSNetClients(); err != nil {
+		t.Fatalf("CloseTSNetClients: %v", err)
+	}
+	if !created[0].closed.Load() {
+		t.Fatal("expected CloseTSNetClients to close pooled tsnet instance")
+	}
+
+	// Lock was released so another instance can acquire the same state_dir.
+	fc3, err := dialTailscaleTSNet(ctx, spec)
+	if err != nil {
+		t.Fatalf("dial after CloseTSNetClients: %v", err)
+	}
+	_ = fc3.Close()
+	if len(created) != 2 {
+		t.Fatalf("expected fresh instance after CloseTSNetClients, got %d", len(created))
+	}
+}
+
+func TestTSNetClientPoolEvictsEntryOnUpFailure(t *testing.T) {
+	_ = CloseTSNetClients()
+	origFactory := newTSNetClientInstance
+	t.Cleanup(func() {
+		_ = CloseTSNetClients()
+		newTSNetClientInstance = origFactory
+	})
+
+	errBoom := errors.New("tsnet up failed")
+	var attempt atomic.Int32
+	var first, second *fakeTSNetClientInstance
+	newTSNetClientInstance = func(spec TransportSpec, defaultHostname string, ephemeral bool) tsnetClientInstance {
+		inst := &fakeTSNetClientInstance{spec: spec, ephemeral: ephemeral}
+		if attempt.Add(1) == 1 {
+			inst.upErr = errBoom
+			first = inst
+		} else {
+			second = inst
+		}
+		return inst
+	}
+
+	spec := TransportSpec{
+		Driver:   "tailscale",
+		Mode:     "tsnet",
+		Hostname: "retry-client",
+		StateDir: filepath.Join(t.TempDir(), "state"),
+		Addr:     "peer-a:8653",
+	}
+
+	ctx := context.Background()
+	if _, err := dialTailscaleTSNet(ctx, spec); !errors.Is(err, errBoom) {
+		t.Fatalf("first dial err = %v, want errBoom", err)
+	}
+	if first == nil || !first.closed.Load() {
+		t.Fatal("expected failed Up instance to be closed and evicted")
+	}
+
+	fc, err := dialTailscaleTSNet(ctx, spec)
+	if err != nil {
+		t.Fatalf("second dial after evicted Up failure: %v", err)
+	}
+	_ = fc.Close()
+	if second == nil || second.upCalls.Load() != 1 {
+		t.Fatal("expected second dial to create and bring up a fresh instance")
+	}
+}
+
+func TestTSNetStateDirLockConflictBehavior(t *testing.T) {
+	_ = CloseTSNetClients()
+	origFactory := newTSNetClientInstance
+	t.Cleanup(func() {
+		_ = CloseTSNetClients()
+		newTSNetClientInstance = origFactory
+	})
+
+	stateDir := filepath.Join(t.TempDir(), "shared-state")
+	lock, err := tryLockTSNetDir(stateDir)
+	if err != nil {
+		t.Fatalf("tryLockTSNetDir: %v", err)
+	}
+	defer func() { _ = lock.Release() }()
+
+	// Listener must fail closed when state_dir is already locked.
+	_, err = listenTailscaleTSNet(context.Background(), TransportSpec{
+		Driver:   "tailscale",
+		Mode:     "tsnet",
+		Addr:     ":8653",
+		StateDir: stateDir,
+	})
+	if !errors.Is(err, ErrInvalidTransport) {
+		t.Fatalf("listener on locked state_dir err = %v, want ErrInvalidTransport", err)
+	}
+
+	// Client without auth key must fail closed with clear ErrInvalidTransport.
+	t.Setenv("TEST_TSNET_CONFLICT_KEY", "")
+	clientSpec := TransportSpec{
+		Driver:     "tailscale",
+		Mode:       "tsnet",
+		Hostname:   "chrome",
+		StateDir:   stateDir,
+		AuthKeyEnv: "TEST_TSNET_CONFLICT_KEY",
+		Addr:       "peer-a:8653",
+	}
+	if _, err := dialTailscaleTSNet(context.Background(), clientSpec); !errors.Is(err, ErrInvalidTransport) {
+		t.Fatalf("client without auth key on locked state_dir err = %v, want ErrInvalidTransport", err)
+	}
+
+	// Client WITH auth key falls back to an isolated ephemeral temp dir and suffixed hostname.
+	t.Setenv("TEST_TSNET_CONFLICT_KEY", "tskey-auth-ephemeral")
+	var captured *fakeTSNetClientInstance
+	newTSNetClientInstance = func(spec TransportSpec, defaultHostname string, ephemeral bool) tsnetClientInstance {
+		inst := &fakeTSNetClientInstance{spec: spec, ephemeral: ephemeral}
+		captured = inst
+		return inst
+	}
+
+	fc, err := dialTailscaleTSNet(context.Background(), clientSpec)
+	if err != nil {
+		t.Fatalf("client with auth key on locked state_dir: %v", err)
+	}
+	_ = fc.Close()
+
+	if captured == nil || !captured.ephemeral {
+		t.Fatal("expected ephemeral fallback when state_dir is locked and auth key is set")
+	}
+	if captured.spec.StateDir == stateDir || captured.spec.StateDir == "" {
+		t.Fatalf("expected isolated temp state_dir, got %q", captured.spec.StateDir)
+	}
+	if !strings.HasPrefix(captured.spec.Hostname, "chrome-") || captured.spec.Hostname == "chrome" {
+		t.Fatalf("expected suffixed hostname starting with chrome-, got %q", captured.spec.Hostname)
+	}
+	if _, statErr := os.Stat(captured.spec.StateDir); statErr != nil {
+		t.Fatalf("expected ephemeral dir %q to exist while pooled: %v", captured.spec.StateDir, statErr)
+	}
+
+	if err := CloseTSNetClients(); err != nil {
+		t.Fatalf("CloseTSNetClients: %v", err)
+	}
+	if _, statErr := os.Stat(captured.spec.StateDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected ephemeral dir %q to be removed on cleanup, statErr=%v", captured.spec.StateDir, statErr)
+	}
+}
+
+func TestSetTSNetUserLogSinkRoutesAndRestores(t *testing.T) {
+	var routed []string
+	restore := SetTSNetUserLogSink(func(msg string) {
+		routed = append(routed, msg)
+	})
+
+	stderrOut := captureStderr(t, func() {
+		tsnetUserLogf("Visit https://login.tailscale.com/a/xyz\n")
+	})
+	if stderrOut != "" {
+		t.Fatalf("expected empty stderr while sink active, got %q", stderrOut)
+	}
+	if len(routed) != 1 || routed[0] != "Visit https://login.tailscale.com/a/xyz" {
+		t.Fatalf("routed = %#v", routed)
+	}
+
+	restore()
+	stderrRestored := captureStderr(t, func() {
+		tsnetUserLogf("Restored stderr message")
+	})
+	if !strings.Contains(stderrRestored, "tsnet: Restored stderr message\n") {
+		t.Fatalf("expected stderr after restore, got %q", stderrRestored)
 	}
 }
