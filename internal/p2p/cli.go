@@ -49,17 +49,27 @@ func RunCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+var defaultStreamIdleTimeout = 5 * time.Minute
+
 func serveEndpointTurns(
 	ctx context.Context,
 	ep *Endpoint,
 	ownerPubs []ed25519.PublicKey,
 	emitCover bool,
 	serveLoop bool,
+	idleTimeout time.Duration,
 	turnTimeout time.Duration,
 	onTurnTimeout func(),
 	handler InteractiveTurnHandler,
 ) error {
 	for {
+		dec, err := ep.RecvEncryptedWithIdleTimeout(ctx, idleTimeout)
+		if err != nil {
+			if serveLoop && ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
 		turnCtx := ctx
 		var turnCancel context.CancelFunc
 		var stopTurn func() bool
@@ -69,7 +79,7 @@ func serveEndpointTurns(
 				stopTurn = context.AfterFunc(turnCtx, onTurnTimeout)
 			}
 		}
-		err := ep.ServeOneTurnInteractive(turnCtx, ownerPubs, p2pcrypto.DefaultCoalesceWindow, emitCover, handler)
+		err = ep.serveDecodedTurnInteractive(turnCtx, dec, ownerPubs, p2pcrypto.DefaultCoalesceWindow, emitCover, nil, handler)
 		if stopTurn != nil {
 			stopTurn()
 		}
@@ -106,13 +116,17 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 	bridgeCmd := fs.String("bridge-cmd", "", "optional JSON-lines stdio bridge worker command (e.g. geminish p2p-exec)")
 	emitCover := fs.Bool("cover", false, "emit constant-cadence cover ticks during turns")
 	serveLoop := fs.Bool("serve", false, "keep accepting sequential turns/connections until stopped")
-	connTimeout := fs.Duration("conn-timeout", 60*time.Second, "per-connection handshake/turn deadline for TCP node mode")
+	connTimeout := fs.Duration("conn-timeout", 60*time.Second, "per-connection handshake deadline for stream/TCP node mode")
+	turnTimeout := fs.Duration("turn-timeout", 0, "optional per-turn execution deadline for stream/TCP node mode (0 = unlimited)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
 	if *connTimeout <= 0 {
 		return errors.New("--conn-timeout must be positive")
+	}
+	if *turnTimeout < 0 {
+		return errors.New("--turn-timeout must be non-negative")
 	}
 	if *echoCmd != "" && *bridgeCmd != "" {
 		return errors.New("--exec and --bridge-cmd are mutually exclusive")
@@ -202,10 +216,10 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 	allowedPeers := []p2pcrypto.PeerPublic{clientPub}
 
 	if len(parsedListeners) > 0 {
-		return ServeMultiListeners(ctx, parsedListeners, localID, allowedPeers, tier, store, ownerPubs, *emitCover, *connTimeout, handler, stdout)
+		return serveMultiListenersWithTimeouts(ctx, parsedListeners, localID, allowedPeers, tier, store, ownerPubs, *emitCover, *connTimeout, defaultStreamIdleTimeout, *turnTimeout, handler, stdout)
 	}
 	if *tcpListen != "" {
-		return runCLITCPNode(ctx, normalizedTCP, localID, allowedPeers, tier, store, ownerPubs, *emitCover, *serveLoop, *connTimeout, handler, stdout)
+		return runCLITCPNodeWithTimeouts(ctx, normalizedTCP, localID, allowedPeers, tier, store, ownerPubs, *emitCover, *serveLoop, *connTimeout, defaultStreamIdleTimeout, *turnTimeout, handler, stdout)
 	}
 
 	var bearer FrameConn
@@ -249,7 +263,7 @@ func runCLINode(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return serveEndpointTurns(ctx, ep, ownerPubs, *emitCover, *serveLoop, 0, nil, handler)
+	return serveEndpointTurns(ctx, ep, ownerPubs, *emitCover, *serveLoop, 0, 0, nil, handler)
 }
 
 func runCLITCPNode(
@@ -263,6 +277,25 @@ func runCLITCPNode(
 	emitCover bool,
 	serveLoop bool,
 	connTimeout time.Duration,
+	handler InteractiveTurnHandler,
+	stdout io.Writer,
+) error {
+	return runCLITCPNodeWithTimeouts(ctx, tcpListen, localID, allowedPeers, tier, store, ownerPubs, emitCover, serveLoop, connTimeout, defaultStreamIdleTimeout, 0, handler, stdout)
+}
+
+func runCLITCPNodeWithTimeouts(
+	ctx context.Context,
+	tcpListen string,
+	localID *p2pcrypto.PeerIdentity,
+	allowedPeers []p2pcrypto.PeerPublic,
+	tier p2pwire.TransportMode,
+	store *p2pwire.LocalStore,
+	ownerPubs []ed25519.PublicKey,
+	emitCover bool,
+	serveLoop bool,
+	connTimeout time.Duration,
+	idleTimeout time.Duration,
+	turnTimeout time.Duration,
 	handler InteractiveTurnHandler,
 	stdout io.Writer,
 ) error {
@@ -293,11 +326,11 @@ func runCLITCPNode(
 		if err != nil {
 			return err
 		}
-		turnTimeout := time.Duration(0)
+		effectiveIdle := time.Duration(0)
 		if loop {
-			turnTimeout = connTimeout
+			effectiveIdle = idleTimeout
 		}
-		return serveEndpointTurns(ctx, ep, ownerPubs, emitCover, loop, turnTimeout, func() { _ = rawConn.Close() }, handler)
+		return serveEndpointTurns(ctx, ep, ownerPubs, emitCover, loop, effectiveIdle, turnTimeout, func() { _ = rawConn.Close() }, handler)
 	}
 
 	if !serveLoop {

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,12 +16,54 @@ import (
 	"github.com/hauntedfail/geminus/internal/p2pwire"
 )
 
-const (
-	p2pClientReconnectMaxAttempts = 4
-	p2pClientReconnectMinDelay    = 250 * time.Millisecond
-	p2pClientReconnectMaxDelay    = 2 * time.Second
-	p2pClientReconnectDialCap     = 15 * time.Second
+var (
+	p2pClientTSNetReconnectDialCap = 45 * time.Second
+	p2pClientTSNetMidTurnRecoverCap = 30 * time.Second
+	p2pStreamKeepaliveInterval      = 30 * time.Second
+	p2pStreamKeepaliveWriteTimeout  = 10 * time.Second
 )
+
+const (
+	p2pClientReconnectMaxAttempts   = 4
+	p2pClientReconnectMinDelay      = 250 * time.Millisecond
+	p2pClientReconnectMaxDelay      = 2 * time.Second
+	p2pClientReconnectDialCap       = 15 * time.Second
+	p2pClientMidTurnRecoverCap      = 10 * time.Second
+)
+
+func isTSNetConfig(cfg p2pConfig) bool {
+	if cfg.transportSpec == nil || cfg.transportSpec.NormalizedDriver() != "tailscale" {
+		return false
+	}
+	m := strings.ToLower(strings.TrimSpace(cfg.transportSpec.Mode))
+	return m == "" || m == "tsnet"
+}
+
+func reconnectDialTimeout(cfg p2pConfig) time.Duration {
+	capTimeout := p2pClientReconnectDialCap
+	if isTSNetConfig(cfg) {
+		capTimeout = p2pClientTSNetReconnectDialCap
+	}
+	if cfg.timeout > 0 && cfg.timeout < capTimeout {
+		return cfg.timeout
+	}
+	return capTimeout
+}
+
+func midTurnRecoverTimeout(cfg p2pConfig) time.Duration {
+	capTimeout := p2pClientMidTurnRecoverCap
+	if isTSNetConfig(cfg) {
+		capTimeout = p2pClientTSNetMidTurnRecoverCap
+	}
+	if cfg.timeout > 0 && cfg.timeout < capTimeout {
+		return cfg.timeout
+	}
+	return capTimeout
+}
+
+func isStreamKeepaliveBearer(kind string) bool {
+	return kind == "tailscale-tsnet" || kind == "tailscale-system"
+}
 
 // p2pConnector owns the active fail-closed P2P Endpoint and its optional cover
 // loop for a live chat session. When the underlying bearer closes due to a
@@ -70,19 +113,32 @@ func newP2PConnector(
 }
 
 func (c *p2pConnector) startCoverLocked(ep *p2p.Endpoint) {
-	if !c.cfg.cover || ep == nil {
+	if ep == nil {
+		return
+	}
+	var interval, timeout time.Duration
+	switch {
+	case c.cfg.cover:
+		interval = p2pCoverInterval
+		timeout = c.cfg.timeout
+		if timeout <= 0 {
+			timeout = p2pDefaultTimeout
+		}
+	case ep.Bearer != nil && isStreamKeepaliveBearer(ep.Bearer.Kind()) && p2pStreamKeepaliveInterval > 0:
+		interval = p2pStreamKeepaliveInterval
+		timeout = p2pStreamKeepaliveWriteTimeout
+		if timeout <= 0 {
+			timeout = 10 * time.Second
+		}
+	default:
 		return
 	}
 	coverCtx, coverCancel := context.WithCancel(c.runCtx)
 	c.coverCancel = coverCancel
-	timeout := c.cfg.timeout
-	if timeout <= 0 {
-		timeout = p2pDefaultTimeout
-	}
 	c.coverWg.Add(1)
 	go func() {
 		defer c.coverWg.Done()
-		ticker := time.NewTicker(p2pCoverInterval)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -93,6 +149,9 @@ func (c *p2pConnector) startCoverLocked(ep *p2p.Endpoint) {
 				err := ep.SendEncrypted(tickCtx, p2pwire.StreamInteractive, p2pcrypto.FrameKindCover, nil)
 				tickCancel()
 				if err != nil {
+					if coverCtx.Err() == nil && ep.Bearer != nil {
+						_ = ep.Bearer.Close()
+					}
 					return
 				}
 			}
@@ -210,10 +269,7 @@ func (c *p2pConnector) Reconnect(ctx context.Context) (*p2p.Endpoint, error) {
 		_ = oldEp.Bearer.Close()
 	}
 
-	dialTimeout := c.cfg.timeout
-	if dialTimeout <= 0 || dialTimeout > p2pClientReconnectDialCap {
-		dialTimeout = p2pClientReconnectDialCap
-	}
+	dialTimeout := reconnectDialTimeout(c.cfg)
 
 	var lastErr error
 	backoff := p2pClientReconnectMinDelay
@@ -320,10 +376,7 @@ func (c *p2pConnector) SendTurn(
 	// prompt, but restore the bearer immediately so the next turn works.
 	if ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) &&
 		(errors.Is(err, p2p.ErrClosed) || errors.Is(err, p2pwire.ErrFailClosed) || p2p.IsBearerClosed(ep.Bearer)) {
-		recTimeout := c.Config().timeout
-		if recTimeout <= 0 || recTimeout > 10*time.Second {
-			recTimeout = 10 * time.Second
-		}
+		recTimeout := midTurnRecoverTimeout(c.Config())
 		recCtx, recCancel := context.WithTimeout(c.runCtx, recTimeout)
 		_, rerr := c.Reconnect(recCtx)
 		recCancel()

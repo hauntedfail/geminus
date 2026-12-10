@@ -191,6 +191,24 @@ func ServeMultiListeners(
 	handler InteractiveTurnHandler,
 	stdout io.Writer,
 ) error {
+	return serveMultiListenersWithTimeouts(ctx, specs, localID, allowedPeers, tier, store, ownerPubs, emitCover, connTimeout, defaultStreamIdleTimeout, 0, handler, stdout)
+}
+
+func serveMultiListenersWithTimeouts(
+	ctx context.Context,
+	specs []TransportSpec,
+	localID *p2pcrypto.PeerIdentity,
+	allowedPeers []p2pcrypto.PeerPublic,
+	tier p2pwire.TransportMode,
+	store *p2pwire.LocalStore,
+	ownerPubs []ed25519.PublicKey,
+	emitCover bool,
+	connTimeout time.Duration,
+	idleTimeout time.Duration,
+	turnTimeout time.Duration,
+	handler InteractiveTurnHandler,
+	stdout io.Writer,
+) error {
 	if len(specs) == 0 {
 		return fmt.Errorf("%w: at least one listen spec is required", ErrInvalidTransport)
 	}
@@ -252,7 +270,7 @@ func ServeMultiListeners(
 			if ln.IsShared() {
 				err = serveSharedListenerLoop(runCtx, ln, localID, allowedPeers, tier, store, ownerPubs, emitCover, replay, handler)
 			} else {
-				err = serveStreamListenerLoop(runCtx, ln, localID, allowedPeers, tier, store, ownerPubs, emitCover, connTimeout, replay, handler)
+				err = serveStreamListenerLoopWithTimeouts(runCtx, ln, localID, allowedPeers, tier, store, ownerPubs, emitCover, connTimeout, idleTimeout, turnTimeout, replay, handler)
 			}
 			if err != nil && runCtx.Err() == nil {
 				select {
@@ -341,6 +359,24 @@ func serveStreamListenerLoop(
 	replay *msg1ReplayGuard,
 	handler InteractiveTurnHandler,
 ) error {
+	return serveStreamListenerLoopWithTimeouts(ctx, ln, localID, allowedPeers, tier, store, ownerPubs, emitCover, connTimeout, defaultStreamIdleTimeout, 0, replay, handler)
+}
+
+func serveStreamListenerLoopWithTimeouts(
+	ctx context.Context,
+	ln Listener,
+	localID *p2pcrypto.PeerIdentity,
+	allowedPeers []p2pcrypto.PeerPublic,
+	tier p2pwire.TransportMode,
+	store *p2pwire.LocalStore,
+	ownerPubs []ed25519.PublicKey,
+	emitCover bool,
+	connTimeout time.Duration,
+	idleTimeout time.Duration,
+	turnTimeout time.Duration,
+	replay *msg1ReplayGuard,
+	handler InteractiveTurnHandler,
+) error {
 	streamCtx, streamCancel := context.WithCancel(ctx)
 	sem := make(chan struct{}, maxConcurrentStreamConns)
 	var connWG sync.WaitGroup
@@ -375,7 +411,7 @@ func serveStreamListenerLoop(
 				if err != nil {
 					return
 				}
-				_ = serveEndpointTurns(streamCtx, ep, ownerPubs, emitCover, true, connTimeout, func() { _ = fc.Close() }, handler)
+				_ = serveEndpointTurns(streamCtx, ep, ownerPubs, emitCover, true, idleTimeout, turnTimeout, func() { _ = fc.Close() }, handler)
 			}(fc)
 		default:
 			// Shed excess connections cleanly before spawning a goroutine.
