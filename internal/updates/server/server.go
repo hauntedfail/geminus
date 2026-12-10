@@ -363,8 +363,12 @@ func (s *Server) release(w http.ResponseWriter, r *http.Request) answer {
 func (s *Server) state(w http.ResponseWriter, r *http.Request) answer {
 	version := r.PathValue("version")
 	s.mu.Lock()
+	building := s.building
 	last := s.last
 	s.mu.Unlock()
+	if building == version {
+		return s.say(w, http.StatusOK, last)
+	}
 	switch _, _, err := s.readManifest(version); {
 	case err == nil:
 		return s.say(w, http.StatusOK, updates.Build{Version: version, State: updates.Published})
@@ -382,15 +386,14 @@ func (s *Server) build(version string) {
 	s.log.Info("building", "version", version)
 	began := time.Now()
 	m, err := s.make(version)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.building = ""
 	if err != nil {
+		s.mu.Lock()
+		s.building = ""
 		s.last = updates.Build{Version: version, State: updates.Failed, Error: end(err.Error())}
+		s.mu.Unlock()
 		s.log.Error("the build failed", "version", version, "err", err)
 		return
 	}
-	s.last = updates.Build{Version: version, State: updates.Published}
 	s.log.Info("published", "version", version, "files", len(m.Files), "took", time.Since(began).Round(time.Millisecond))
 }
 
@@ -469,6 +472,8 @@ func (s *Server) store(version, work string) (updates.Manifest, error) {
 	if err := s.advanceChannelPointers(version); err != nil {
 		return updates.Manifest{}, fmt.Errorf("store the latest release: %w", err)
 	}
+	s.building = ""
+	s.last = updates.Build{Version: version, State: updates.Published}
 	return m, nil
 }
 
