@@ -13,7 +13,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/hauntedfail/geminus/internal/tui"
+	"github.com/SIDECHANNEL1/geminus/internal/tui"
 )
 
 const notifyEnv = "GEMINUS_NOTIFY"

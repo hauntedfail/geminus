@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 func TestTheDirectoryCanBeChosenUntilTheConversationStarts(t *testing.T) {

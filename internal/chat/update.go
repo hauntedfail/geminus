@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/updates"
-	"github.com/hauntedfail/geminus/internal/version"
+	"github.com/SIDECHANNEL1/geminus/internal/updates"
+	"github.com/SIDECHANNEL1/geminus/internal/version"
 )
 
 // geminus replaces its own program with the latest release when asked to

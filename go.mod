@@ -1,4 +1,4 @@
-module github.com/hauntedfail/geminus
+module github.com/SIDECHANNEL1/geminus
 
 go 1.27.4
 

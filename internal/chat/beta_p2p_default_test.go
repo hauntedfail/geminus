@@ -12,14 +12,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/honcho/honchotest"
-	"github.com/hauntedfail/geminus/internal/p2p"
-	"github.com/hauntedfail/geminus/internal/p2pcrypto"
-	"github.com/hauntedfail/geminus/internal/p2pwire"
-	"github.com/hauntedfail/geminus/internal/profile"
-	"github.com/hauntedfail/geminus/internal/updates"
-	"github.com/hauntedfail/geminus/internal/version"
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/honcho/honchotest"
+	"github.com/SIDECHANNEL1/geminus/internal/p2p"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pcrypto"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pwire"
+	"github.com/SIDECHANNEL1/geminus/internal/profile"
+	"github.com/SIDECHANNEL1/geminus/internal/updates"
+	"github.com/SIDECHANNEL1/geminus/internal/version"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 func TestChannelSwitchingRollbackAndVersionPinning(t *testing.T) {

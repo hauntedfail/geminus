@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/p2pcrypto"
-	"github.com/hauntedfail/geminus/internal/p2pwire"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pcrypto"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pwire"
 )
 
 func TestTailscaleDriverRegisteredAndValidation(t *testing.T) {

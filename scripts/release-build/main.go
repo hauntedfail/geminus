@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/hauntedfail/geminus/internal/updates"
-	"github.com/hauntedfail/geminus/internal/updates/build"
+	"github.com/SIDECHANNEL1/geminus/internal/updates"
+	"github.com/SIDECHANNEL1/geminus/internal/updates/build"
 )
 
 func main() {

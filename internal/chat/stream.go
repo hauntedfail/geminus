@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/e2ee"
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/e2ee"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 const streamReconnectDelay = 500 * time.Millisecond

@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	versionFlag = "-X github.com/hauntedfail/geminus/internal/version.Version="
-	keyFlag     = "-X github.com/hauntedfail/geminus/internal/updates.releaseKey="
+	versionFlag = "-X github.com/SIDECHANNEL1/geminus/internal/version.Version="
+	keyFlag     = "-X github.com/SIDECHANNEL1/geminus/internal/updates.releaseKey="
 )
 
 // buildAs builds pkg as version, trusting the release key given (the one in

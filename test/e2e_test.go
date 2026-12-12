@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/honcho/honchotest"
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/honcho/honchotest"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 const secretHex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"

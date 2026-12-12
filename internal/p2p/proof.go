@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/p2pcrypto"
-	"github.com/hauntedfail/geminus/internal/p2pwire"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pcrypto"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pwire"
 )
 
 // SessionProof summarizes verifiable cryptographic and privacy properties of a

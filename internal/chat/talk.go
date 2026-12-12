@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/honcho"
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/honcho"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 // latestCount is how many of the newest messages are read while watching.

@@ -15,8 +15,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/p2pcrypto"
-	"github.com/hauntedfail/geminus/internal/p2pwire"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pcrypto"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pwire"
 )
 
 // RunCLI executes the P2P Privacy CLI subcommands shared by `geminus p2p` and `geminised`.

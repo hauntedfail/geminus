@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/splash"
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/splash"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 func TestClawdCommandConfigAndPersistence(t *testing.T) {

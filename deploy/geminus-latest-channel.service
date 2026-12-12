@@ -10,7 +10,7 @@ After=network-online.target
 ExecStart=%h/.local/bin/geminus-latest-channel -listen 127.0.0.1:8651 \
     -dir %h/.local/share/geminus/updates \
     -key %h/.config/geminus/release.key \
-    -repo git@github-geminus:hauntedfail/geminus.git \
+    -repo git@github-geminus:SIDECHANNEL1/geminus.git \
     -go %h/.local/go/bin/go
 Restart=always
 RestartSec=2

@@ -18,9 +18,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/e2ee"
-	"github.com/hauntedfail/geminus/internal/profile"
-	"github.com/hauntedfail/geminus/internal/version"
+	"github.com/SIDECHANNEL1/geminus/internal/e2ee"
+	"github.com/SIDECHANNEL1/geminus/internal/profile"
+	"github.com/SIDECHANNEL1/geminus/internal/version"
 )
 
 const (

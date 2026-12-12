@@ -11,7 +11,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/hauntedfail/geminus/internal/splash"
+	"github.com/SIDECHANNEL1/geminus/internal/splash"
 )
 
 const (

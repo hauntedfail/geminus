@@ -1,6 +1,6 @@
 package chat
 
-import "github.com/hauntedfail/geminus/internal/tui"
+import "github.com/SIDECHANNEL1/geminus/internal/tui"
 
 type (
 	key         = tui.Key

@@ -11,7 +11,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 func (a *App) slashConfig(arg string) error {

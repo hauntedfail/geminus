@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/e2ee"
+	"github.com/SIDECHANNEL1/geminus/internal/e2ee"
 )
 
 func mustPairSession(t *testing.T) (idI, idR *PeerIdentity, sessI, sessR *Session, keysI, keysR *SessionKeys) {

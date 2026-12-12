@@ -18,10 +18,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/e2ee"
-	"github.com/hauntedfail/geminus/internal/honcho"
-	"github.com/hauntedfail/geminus/internal/honcho/honchotest"
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/e2ee"
+	"github.com/SIDECHANNEL1/geminus/internal/honcho"
+	"github.com/SIDECHANNEL1/geminus/internal/honcho/honchotest"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 // fakeStreamHermes mimics `hermes chat --format stream-json`, emitting an early

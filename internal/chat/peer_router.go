@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/honcho"
-	"github.com/hauntedfail/geminus/internal/profile"
-	"github.com/hauntedfail/geminus/internal/version"
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/honcho"
+	"github.com/SIDECHANNEL1/geminus/internal/profile"
+	"github.com/SIDECHANNEL1/geminus/internal/version"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 const unifiedDiscoveryTimeout = 5 * time.Second

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hauntedfail/geminus/assets/logo"
+	"github.com/SIDECHANNEL1/geminus/assets/logo"
 )
 
 func art(t testing.TB) *Art {

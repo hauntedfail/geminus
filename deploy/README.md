@@ -37,10 +37,10 @@ chmod 600 ~/.ssh/config
 Register the public half on GitHub without write access (on a computer with `gh`):
 
 ```sh
-gh repo deploy-key add id_ed25519_geminus_deploy.pub --repo hauntedfail/geminus --title "sibyl: geminus-latest-channel (read-only)"
+gh repo deploy-key add id_ed25519_geminus_deploy.pub --repo SIDECHANNEL1/geminus --title "sibyl: geminus-latest-channel (read-only)"
 ```
 
-Check on sibyl: `git ls-remote --tags git@github-geminus:hauntedfail/geminus.git` lists the tags without asking anything.
+Check on sibyl: `git ls-remote --tags git@github-geminus:SIDECHANNEL1/geminus.git` lists the tags without asking anything.
 
 ## 3. The program, its key and its unit
 

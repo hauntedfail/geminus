@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hauntedfail/geminus/internal/honcho"
-	"github.com/hauntedfail/geminus/internal/honcho/honchotest"
+	"github.com/SIDECHANNEL1/geminus/internal/honcho"
+	"github.com/SIDECHANNEL1/geminus/internal/honcho/honchotest"
 )
 
 func client(t *testing.T, srv *honchotest.Server) *honcho.Client {

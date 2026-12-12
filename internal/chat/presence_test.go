@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 func TestPresencePublishedOnPromptAndResume(t *testing.T) {
