@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/honcho"
-	"github.com/hauntedfail/geminus/internal/honcho/honchotest"
-	"github.com/hauntedfail/geminus/internal/profile"
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/honcho"
+	"github.com/SIDECHANNEL1/geminus/internal/honcho/honchotest"
+	"github.com/SIDECHANNEL1/geminus/internal/profile"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 // screen is what the person would see: a concurrency-safe output buffer.

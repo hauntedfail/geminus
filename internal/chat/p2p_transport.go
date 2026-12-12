@@ -7,10 +7,10 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/hauntedfail/geminus/internal/p2p"
-	"github.com/hauntedfail/geminus/internal/p2pcrypto"
-	"github.com/hauntedfail/geminus/internal/p2pwire"
-	"github.com/hauntedfail/geminus/internal/profile"
+	"github.com/SIDECHANNEL1/geminus/internal/p2p"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pcrypto"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pwire"
+	"github.com/SIDECHANNEL1/geminus/internal/profile"
 )
 
 func routeToTransportSpec(name string, r profile.TransportRouteConfig) p2p.TransportSpec {

@@ -19,9 +19,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/p2p"
-	"github.com/hauntedfail/geminus/internal/p2pcrypto"
-	"github.com/hauntedfail/geminus/internal/p2pwire"
+	"github.com/SIDECHANNEL1/geminus/internal/p2p"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pcrypto"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pwire"
 )
 
 // e2eMockNostrRelay implements a lightweight NIP-01 ephemeral WebSocket relay

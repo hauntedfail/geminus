@@ -21,16 +21,16 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/profile"
-	"github.com/hauntedfail/geminus/internal/updates"
-	"github.com/hauntedfail/geminus/internal/updates/build"
-	"github.com/hauntedfail/geminus/internal/updates/server"
-	"github.com/hauntedfail/geminus/internal/version"
+	"github.com/SIDECHANNEL1/geminus/internal/profile"
+	"github.com/SIDECHANNEL1/geminus/internal/updates"
+	"github.com/SIDECHANNEL1/geminus/internal/updates/build"
+	"github.com/SIDECHANNEL1/geminus/internal/updates/server"
+	"github.com/SIDECHANNEL1/geminus/internal/version"
 )
 
 const (
 	defaultListen = "127.0.0.1:8651"
-	defaultRepo   = "git@github.com:hauntedfail/geminus.git"
+	defaultRepo   = "git@github.com:SIDECHANNEL1/geminus.git"
 	// A program is at most 32 MiB and may cross a slow link.
 	transferTimeout = 5 * time.Minute
 	headerTimeout   = 10 * time.Second

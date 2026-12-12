@@ -1,7 +1,7 @@
 package chat
 
 import (
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 // priorDirectories recalls only owner-signed conversations with a matching

@@ -5,8 +5,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/p2p"
-	"github.com/hauntedfail/geminus/internal/p2pwire"
+	"github.com/SIDECHANNEL1/geminus/internal/p2p"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pwire"
 )
 
 // p2pOTAChecks is owned by the TUI event loop. Stop joins its worker before a

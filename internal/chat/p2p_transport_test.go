@@ -19,10 +19,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/p2p"
-	"github.com/hauntedfail/geminus/internal/p2pcrypto"
-	"github.com/hauntedfail/geminus/internal/p2pwire"
-	"github.com/hauntedfail/geminus/internal/profile"
+	"github.com/SIDECHANNEL1/geminus/internal/p2p"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pcrypto"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pwire"
+	"github.com/SIDECHANNEL1/geminus/internal/profile"
 )
 
 func TestParseArgsTransportFlag(t *testing.T) {

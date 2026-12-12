@@ -8,9 +8,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/hauntedfail/geminus/internal/honcho"
-	"github.com/hauntedfail/geminus/internal/p2pwire"
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/honcho"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pwire"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 const askBoxPrompt = "allow / deny"

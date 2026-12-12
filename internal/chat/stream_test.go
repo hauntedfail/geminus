@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/e2ee"
-	"github.com/hauntedfail/geminus/internal/honcho"
-	"github.com/hauntedfail/geminus/internal/honcho/honchotest"
-	"github.com/hauntedfail/geminus/internal/profile"
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/e2ee"
+	"github.com/SIDECHANNEL1/geminus/internal/honcho"
+	"github.com/SIDECHANNEL1/geminus/internal/honcho/honchotest"
+	"github.com/SIDECHANNEL1/geminus/internal/profile"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 func TestLivePreviewTailStreamsPartialTokensAndCommitsMarkdown(t *testing.T) {

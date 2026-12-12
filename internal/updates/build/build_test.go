@@ -22,7 +22,7 @@ type source struct {
 }
 
 var files = map[string]string{
-	"go.mod":                      "module github.com/hauntedfail/geminus\n\ngo 1.25\n",
+	"go.mod":                      "module github.com/SIDECHANNEL1/geminus\n\ngo 1.25\n",
 	"internal/version/version.go": "package version\n\nvar Version = \"dev\"\n",
 	"internal/updates/key.go":     "package updates\n\nvar releaseKey = \"\"\n\nfunc Key() string { return releaseKey }\n",
 	"cmd/geminus/main.go": `package main
@@ -30,8 +30,8 @@ var files = map[string]string{
 import (
 	"fmt"
 
-	"github.com/hauntedfail/geminus/internal/updates"
-	"github.com/hauntedfail/geminus/internal/version"
+	"github.com/SIDECHANNEL1/geminus/internal/updates"
+	"github.com/SIDECHANNEL1/geminus/internal/version"
 )
 
 func main() { fmt.Println("geminus", version.Version, updates.Key()) }

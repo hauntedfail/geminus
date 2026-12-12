@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 const callTimeout = 30 * time.Second

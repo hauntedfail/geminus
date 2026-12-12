@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 // Path is where the releases are on the server, and DefaultBase the server

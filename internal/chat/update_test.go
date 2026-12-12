@@ -19,9 +19,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/updates"
-	"github.com/hauntedfail/geminus/internal/updates/server"
-	"github.com/hauntedfail/geminus/internal/version"
+	"github.com/SIDECHANNEL1/geminus/internal/updates"
+	"github.com/SIDECHANNEL1/geminus/internal/updates/server"
+	"github.com/SIDECHANNEL1/geminus/internal/version"
 )
 
 // releases is a release server beside a world, and the stand-in for the

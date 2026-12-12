@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/p2pcrypto"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pcrypto"
 )
 
 func TestBridgeWorkerStartupFailFastRejectsBadKeysAndMissingExecutable(t *testing.T) {

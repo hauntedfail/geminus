@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/version"
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/version"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 const (

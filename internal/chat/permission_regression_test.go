@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 type permissionRoundTrip func(*http.Request) (*http.Response, error)

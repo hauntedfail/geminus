@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/p2p"
-	"github.com/hauntedfail/geminus/internal/p2pcrypto"
-	"github.com/hauntedfail/geminus/internal/p2pwire"
+	"github.com/SIDECHANNEL1/geminus/internal/p2p"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pcrypto"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pwire"
 )
 
 func setupP2PTestKeys(t *testing.T) (dir string, clientID, peerID *p2pcrypto.PeerIdentity, ownerPub ed25519.PublicKey, clientKeyPath, peerPubPath, ownerKeyPath string) {

@@ -7,8 +7,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/hauntedfail/geminus/internal/chat"
-	"github.com/hauntedfail/geminus/internal/p2p"
+	"github.com/SIDECHANNEL1/geminus/internal/chat"
+	"github.com/SIDECHANNEL1/geminus/internal/p2p"
 )
 
 func main() {

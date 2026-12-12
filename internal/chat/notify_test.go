@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hauntedfail/geminus/internal/e2ee"
-	"github.com/hauntedfail/geminus/internal/tui"
-	"github.com/hauntedfail/geminus/internal/wire"
+	"github.com/SIDECHANNEL1/geminus/internal/e2ee"
+	"github.com/SIDECHANNEL1/geminus/internal/tui"
+	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
 func extractOSC(raw, prefix string) []string {

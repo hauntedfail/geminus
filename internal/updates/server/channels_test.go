@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/updates"
+	"github.com/SIDECHANNEL1/geminus/internal/updates"
 )
 
 func TestBetaChannelIsolationPromotionAndVersionsCatalog(t *testing.T) {

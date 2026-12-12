@@ -16,11 +16,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/updates"
+	"github.com/SIDECHANNEL1/geminus/internal/updates"
 )
 
 const (
-	module = "github.com/hauntedfail/geminus"
+	module = "github.com/SIDECHANNEL1/geminus"
 	// Targets is every kind of computer a release has a program for.
 	Targets = "darwin-amd64,darwin-arm64,linux-amd64,linux-arm64,windows-amd64,windows-arm64"
 	// maxSaid is how much of what a failed command printed is repeated: its

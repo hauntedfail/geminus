@@ -7,7 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 
-	"github.com/hauntedfail/geminus/internal/e2ee"
+	"github.com/SIDECHANNEL1/geminus/internal/e2ee"
 )
 
 type pendingSendTransition struct {

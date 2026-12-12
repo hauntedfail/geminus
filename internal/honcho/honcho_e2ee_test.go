@@ -10,9 +10,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/hauntedfail/geminus/internal/e2ee"
-	"github.com/hauntedfail/geminus/internal/honcho"
-	"github.com/hauntedfail/geminus/internal/honcho/honchotest"
+	"github.com/SIDECHANNEL1/geminus/internal/e2ee"
+	"github.com/SIDECHANNEL1/geminus/internal/honcho"
+	"github.com/SIDECHANNEL1/geminus/internal/honcho/honchotest"
 )
 
 func TestClientWithE2EEEncryptsWireAndStoresRawInHoncho(t *testing.T) {

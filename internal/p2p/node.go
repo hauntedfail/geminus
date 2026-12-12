@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/p2pcrypto"
-	"github.com/hauntedfail/geminus/internal/p2pwire"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pcrypto"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pwire"
 )
 
 // Endpoint composes Layer 1 (FrameConn), Layer 2 (Hybrid PQ Noise_IK +

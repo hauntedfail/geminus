@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hauntedfail/geminus/assets/logo"
-	"github.com/hauntedfail/geminus/internal/splash"
+	"github.com/SIDECHANNEL1/geminus/assets/logo"
+	"github.com/SIDECHANNEL1/geminus/internal/splash"
 )
 
 const (

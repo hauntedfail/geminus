@@ -3,7 +3,7 @@ package chat
 import (
 	"strings"
 
-	"github.com/hauntedfail/geminus/internal/tui"
+	"github.com/SIDECHANNEL1/geminus/internal/tui"
 )
 
 // request is what the command line asked for.

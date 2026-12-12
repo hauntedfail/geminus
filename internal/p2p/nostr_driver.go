@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/p2pwire"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pwire"
 )
 
 func init() {

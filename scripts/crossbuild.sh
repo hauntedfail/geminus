@@ -12,7 +12,7 @@
 # Exit with a nonzero status on the first failure.
 set -euo pipefail
 
-readonly MODULE="github.com/hauntedfail/geminus"
+readonly MODULE="github.com/SIDECHANNEL1/geminus"
 readonly TARGETS="darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64"
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

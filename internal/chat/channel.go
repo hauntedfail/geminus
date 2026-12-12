@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/profile"
-	"github.com/hauntedfail/geminus/internal/updates"
-	"github.com/hauntedfail/geminus/internal/version"
+	"github.com/SIDECHANNEL1/geminus/internal/profile"
+	"github.com/SIDECHANNEL1/geminus/internal/updates"
+	"github.com/SIDECHANNEL1/geminus/internal/version"
 )
 
 // updateRequest describes options for `geminus update` and `geminus channel`.

@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/hauntedfail/geminus/internal/p2pwire"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pwire"
 )
 
 // encodeQuestionAnswer marshals a structured QuestionAnswerPayload into the

@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/p2p"
-	"github.com/hauntedfail/geminus/internal/p2pwire"
-	"github.com/hauntedfail/geminus/internal/version"
+	"github.com/SIDECHANNEL1/geminus/internal/p2p"
+	"github.com/SIDECHANNEL1/geminus/internal/p2pwire"
+	"github.com/SIDECHANNEL1/geminus/internal/version"
 )
 
 type p2pLiveAskReply struct {

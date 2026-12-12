@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hauntedfail/geminus/internal/splash"
-	"github.com/hauntedfail/geminus/internal/version"
+	"github.com/SIDECHANNEL1/geminus/internal/splash"
+	"github.com/SIDECHANNEL1/geminus/internal/version"
 )
 
 func env(kv ...string) func(string) string {

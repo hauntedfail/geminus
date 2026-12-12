@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/hauntedfail/geminus/internal/splash"
+	"github.com/SIDECHANNEL1/geminus/internal/splash"
 )
 
 type choiceResult struct {
